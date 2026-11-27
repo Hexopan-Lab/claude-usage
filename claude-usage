@@ -1,0 +1,495 @@
+#!/usr/bin/python3
+"""Live terminal dashboard for your Claude plan usage.
+
+Plan percentages come from the same (undocumented) endpoint Claude Code's /usage
+uses, so it may change without notice. Token counts come from local Claude Code
+logs on this machine. Credentials are only read, never written or printed.
+"""
+
+import argparse
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+SESSION = timedelta(hours=5)
+WEEK = timedelta(days=7)
+
+ACCENT = "#d97757"
+MUTED = "#8a8f98"
+TRACK = "#3a3d45"
+GREEN, YELLOW, RED = (80, 200, 120), (240, 190, 60), (235, 80, 80)
+
+
+# ── data ────────────────────────────────────────────────────────────────────
+
+class UsageError(Exception):
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def read_credentials():
+    try:
+        return json.loads((CLAUDE_DIR / ".credentials.json").read_text())["claudeAiOauth"]
+    except (OSError, ValueError, KeyError):
+        raise UsageError("No Claude login found. Run `claude` and sign in.")
+
+
+def fetch_usage():
+    cred = read_credentials()
+    if cred.get("expiresAt", 0) / 1000 < time.time():
+        raise UsageError("Login token expired. Open Claude Code once to refresh it.")
+    request = urllib.request.Request(USAGE_URL, headers={
+        "Authorization": "Bearer " + cred["accessToken"],
+        "anthropic-beta": "oauth-2025-04-20",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            raise UsageError("Login rejected. Open Claude Code to refresh it.")
+        if error.code == 429:
+            wait = error.headers.get("retry-after", "")
+            raise UsageError("Rate limited by the usage API, backing off.",
+                             int(wait) if wait.isdigit() else 300)
+        raise UsageError(f"Usage API returned HTTP {error.code}.")
+    except (OSError, ValueError):
+        raise UsageError("Could not reach the usage API.")
+
+
+def parse_time(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def limit_windows(data):
+    """Normalise the response into a list of {title, percent, resets, length}."""
+    windows = []
+    for item in data.get("limits") or []:
+        session = item.get("group") == "session"
+        scope = item.get("scope") or {}
+        name = (scope.get("model") or {}).get("display_name") or scope.get("surface")
+        if session:
+            title = "5-hour session"
+        elif item.get("kind") == "weekly_all":
+            title = "Weekly · all models"
+        else:
+            title = f"Weekly · {name or item.get('kind')}"
+        windows.append({
+            "title": title,
+            "percent": float(item.get("percent") or 0),
+            "resets": parse_time(item.get("resets_at")),
+            "length": SESSION if session else WEEK,
+        })
+    if windows:
+        return windows
+    for key, title, length in (("five_hour", "5-hour session", SESSION),
+                               ("seven_day", "Weekly · all models", WEEK),
+                               ("seven_day_opus", "Weekly · Opus", WEEK),
+                               ("seven_day_sonnet", "Weekly · Sonnet", WEEK)):
+        item = data.get(key)
+        if item:
+            windows.append({
+                "title": title,
+                "percent": float(item.get("utilization") or 0),
+                "resets": parse_time(item.get("resets_at")),
+                "length": length,
+            })
+    return windows
+
+
+class LocalLogs:
+    """Token usage from ~/.claude/projects, re-reading only files that changed."""
+
+    def __init__(self):
+        self.cache = {}
+
+    def _parse(self, path):
+        records = {}
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if entry.get("type") != "assistant":
+                        continue
+                    message = entry["message"]
+                    usage = message["usage"]
+                    when = parse_time(entry["timestamp"])
+                    key = (message.get("id"), entry.get("requestId"))
+                    parts = [(message.get("model"), usage)]
+                    # Advisor calls are billed separately from the main reply.
+                    parts += [(i.get("model"), i) for i in usage.get("iterations") or []
+                              if i.get("type") == "advisor_message"]
+                    for index, (model, u) in enumerate(parts):
+                        if not when or not model or model == "<synthetic>":
+                            continue
+                        # One reply spans several lines; the last one wins.
+                        records[key + (index,)] = (
+                            when, model,
+                            u.get("input_tokens") or 0,
+                            u.get("output_tokens") or 0,
+                            u.get("cache_creation_input_tokens") or 0,
+                            u.get("cache_read_input_tokens") or 0,
+                        )
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        return records
+
+    def records(self):
+        cutoff = time.time() - (WEEK + timedelta(days=1)).total_seconds()
+        merged = {}
+        for path in (CLAUDE_DIR / "projects").rglob("*.jsonl"):
+            try:
+                stat = path.stat()
+                if stat.st_mtime < cutoff:
+                    continue
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                if self.cache.get(path, (None,))[0] != stamp:
+                    self.cache[path] = (stamp, self._parse(path))
+            except OSError:
+                continue
+            merged.update(self.cache[path][1])  # de-duplicates resumed sessions
+        return list(merged.values())
+
+
+# ── drawing ─────────────────────────────────────────────────────────────────
+
+def blend(a, b, t):
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+def heat(fraction):
+    if fraction < 0.6:
+        return blend(GREEN, YELLOW, fraction / 0.6)
+    return blend(YELLOW, RED, min(1, (fraction - 0.6) / 0.35))
+
+
+def bar(percent, width, elapsed=None):
+    """Gradient bar with 1/8-cell precision and an optional pace marker."""
+    filled = max(0.0, min(100.0, percent)) / 100 * width
+    if percent > 0:
+        filled = max(filled, 0.125)
+    marker = None if elapsed is None else min(width - 1, int(elapsed * width))
+    text = Text()
+    for cell in range(width):
+        color = heat(cell / max(1, width - 1))
+        amount = max(0.0, min(1.0, filled - cell))
+        eighths = int(amount * 8 + 0.5)
+        if cell == marker:
+            text.append("┃", style=f"bold white on {color if amount >= 0.5 else TRACK}")
+        elif eighths >= 8:
+            text.append("█", style=color)
+        elif eighths:
+            text.append(" ▏▎▍▌▋▊▉"[eighths], style=f"{color} on {TRACK}")
+        else:
+            text.append(" ", style=f"on {TRACK}")
+    return text
+
+
+def duration(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if days:
+        return f"{days}d {hours}h {minutes:02}m"
+    if hours:
+        return f"{hours}h {minutes:02}m {seconds:02}s"
+    return f"{minutes}m {seconds:02}s"
+
+
+def window_panel(window, now, width):
+    percent, resets, length = window["percent"], window["resets"], window["length"]
+    color = heat(percent / 100)
+    inner = width - 4
+    elapsed = None
+    if resets and resets > now:
+        elapsed = max(0.0, min(1.0, 1 - (resets - now) / length))
+
+    head = Table.grid(expand=True)
+    head.add_column()
+    head.add_column(justify="right")
+    head.add_row(
+        Text.assemble((f"{percent:.0f}%", f"bold {color}"), (" used", MUTED)),
+        Text.assemble((f"{max(0, 100 - percent):.0f}%", "bold"), (" left", MUTED)),
+    )
+
+    if resets is None:
+        when = Text("Not started. The timer begins with your next message.", style=MUTED)
+        pace = Text("")
+    elif resets <= now:
+        when = Text("Window has reset, waiting for fresh numbers…", style=YELLOW)
+        pace = Text("")
+    else:
+        local = (resets + timedelta(seconds=30)).astimezone()  # nearest minute
+        clock = local.strftime("%H:%M" if local.date() == now.astimezone().date()
+                               else "%a %d %b %H:%M")
+        when = Text.assemble(("⏱ resets in ", MUTED), (duration(resets - now), "bold"),
+                             ("  at ", MUTED), (clock, "bold"))
+        gap = percent - elapsed * 100
+        if percent >= 100:
+            pace = Text("● Limit reached", style=f"bold {heat(1)}")
+        elif gap < -5:
+            pace = Text(f"▼ {-gap:.0f} pts under pace · {elapsed:.0%} of window gone",
+                        style=heat(0))
+        elif gap <= 5:
+            pace = Text(f"● On pace · {elapsed:.0%} of window gone", style=heat(0))
+        else:
+            pace = Text(f"▲ {gap:.0f} pts ahead of pace · {elapsed:.0%} of window gone",
+                        style=heat(0.6))
+        # A projection from the first few minutes of a window is just noise.
+        if elapsed >= 0.1 and 0 < percent < 100:
+            rate = percent / (length * elapsed).total_seconds()
+            full_in = timedelta(seconds=(100 - percent) / rate)
+            if now + full_in < resets:
+                pace.append(f" · full in ~{duration(full_in)}", style=f"bold {heat(1)}")
+            else:
+                pace.append(f" · ~{percent / elapsed:.0f}% at reset", style=MUTED)
+
+    return Panel(
+        Group(head, bar(percent, inner, elapsed), when, *([pace] if pace.plain else [])),
+        title=Text(window["title"], style="bold"), title_align="left",
+        border_style=color, box=box.ROUNDED, width=width,
+    )
+
+
+def breakdown_panel(data, width):
+    rows = (data.get("seven_day_breakdown") or {}).get("rows") or []
+    rows = [r for r in rows if r.get("percent")]
+    if not rows:
+        return None
+    table = Table.grid(padding=(0, 2))
+    table.add_column(width=14, no_wrap=True)
+    table.add_column()
+    table.add_column(justify="right", width=4)
+    for row in sorted(rows, key=lambda r: -r["percent"]):
+        table.add_row(row.get("display_name") or row.get("key"),
+                      Text("━" * max(1, round(row["percent"] / 100 * (width - 28))), style=ACCENT),
+                      f"{row['percent']:.0f}%")
+    return Panel(table, title="[bold]Where this week's usage went", title_align="left",
+                 border_style=TRACK, width=width)
+
+
+def compact_number(value):
+    for limit, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if value >= limit:
+            return f"{value / limit:.1f}{suffix}"
+    return str(value)
+
+
+def window_start(windows, length, now):
+    for w in windows:
+        if w["length"] == length and w["resets"] and w["resets"] > now:
+            return w["resets"] - length
+    return now - length
+
+
+def tokens_panel(records, windows, now, width):
+    table = Table(box=box.SIMPLE_HEAD, show_edge=False, expand=True,
+                  header_style=MUTED, padding=(0, 1))
+    for name in ("Model", "Input", "Output", "Cache write", "Cache read", "Msgs"):
+        table.add_column(name, justify="left" if name == "Model" else "right", no_wrap=True)
+    empty = True
+    for label, length in (("This 5-hour window", SESSION), ("This week", WEEK)):
+        start = window_start(windows, length, now)
+        totals = {}
+        for when, model, *counts in records:
+            if when >= start:
+                row = totals.setdefault(model, [0, 0, 0, 0, 0])
+                for i, n in enumerate(counts):
+                    row[i] += n
+                row[4] += 1
+        table.add_row(Text(label, style=f"bold {ACCENT}"))
+        if not totals:
+            table.add_row(Text("  nothing yet", style=MUTED))
+        for model, row in sorted(totals.items(), key=lambda kv: -kv[1][1]):
+            empty = False
+            table.add_row("  " + model.removeprefix("claude-"),
+                          *map(compact_number, row[:4]), str(row[4]))
+    if empty and not records:
+        return None
+    return Panel(table, title="[bold]Claude Code tokens · this machine only", title_align="left",
+                 border_style=TRACK, width=width)
+
+
+def activity_panel(records, now, width):
+    """Output tokens per time slice over the last 24 hours."""
+    slots = width - 4
+    span = timedelta(hours=24)
+    buckets = [0] * slots
+    for when, _model, _input, output, *_ in records:
+        age = now - when
+        if timedelta(0) <= age < span:
+            buckets[slots - 1 - int(age / span * slots)] += output
+    peak = max(buckets)
+    if not peak:
+        return None
+    line = Text()
+    for value in buckets:
+        if value:
+            level = value / peak
+            line.append("▁▂▃▄▅▆▇█"[min(7, int(level * 8))], style=ACCENT)
+        else:
+            line.append("·", style=TRACK)
+    axis = Text("24h ago" + " " * (slots - 10) + "now", style=MUTED)
+    return Panel(Group(line, axis), title="[bold]Activity · output tokens", title_align="left",
+                 border_style=TRACK, width=width)
+
+
+def money(amount):
+    value = amount["amount_minor"] / 10 ** amount["exponent"]
+    return f"{value:.2f} {amount['currency']}"
+
+
+def credits_line(data):
+    spend = data.get("spend") or {}
+    if not spend.get("used") or not spend.get("limit"):
+        return None
+    state = "on" if spend.get("enabled") else "off"
+    if spend.get("disabled_reason"):
+        state += f" ({spend['disabled_reason'].replace('_', ' ')})"
+    return Text.assemble((" Extra credits ", MUTED), (state, "bold"),
+                         ("  ·  spent ", MUTED), money(spend["used"]),
+                         (" of ", MUTED), money(spend["limit"]))
+
+
+class Dashboard:
+    def __init__(self, interval):
+        self.interval = interval
+        self.logs = LocalLogs()
+        self.data = {}
+        self.records = []
+        self.error = None
+        self.updated = None
+        self.next_poll = 0
+
+    def poll(self):
+        wait = self.interval
+        try:
+            self.data = fetch_usage()
+            self.updated = datetime.now()
+            self.error = None
+        except UsageError as error:
+            self.error = str(error)
+            wait = max(wait, error.retry_after)
+        self.records = self.logs.records()
+        self.next_poll = time.monotonic() + wait
+
+    def render(self, console, live=False):
+        now = datetime.now(timezone.utc)
+        width = max(50, min(console.width, 90))
+        try:
+            windows = limit_windows(self.data)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            windows = []
+
+        header = Text.assemble((" ✻ Claude usage", f"bold {ACCENT}"))
+        try:
+            cred = read_credentials()
+            plan = (cred.get("subscriptionType") or "").title()
+            tier = (cred.get("rateLimitTier") or "").rsplit("_", 1)[-1]
+            if tier.endswith("x"):
+                plan += f" {tier}"
+            header.append(f"   {plan} plan" if plan else "", style=MUTED)
+        except UsageError:
+            pass
+
+        top = [header]
+        if self.error:
+            stale = " Showing the last good numbers." if self.updated else ""
+            top.append(Text(f" ⚠ {self.error}{stale}", style=f"bold {heat(0.6)}"))
+        top += [window_panel(w, now, width) for w in windows]
+        if self.data and not windows:
+            top.append(Text(" ⚠ Unrecognised usage response. Try --json.", style=heat(0.6)))
+
+        status = f" updated {self.updated:%H:%M:%S}" if self.updated else " no plan data yet"
+        if live:
+            left = max(0, int(self.next_poll - time.monotonic()))
+            status += f" · next in {left}s · Ctrl-C to quit"
+        footer = Text(status + "   ┃ = time elapsed", style=MUTED)
+
+        sections = [lambda: breakdown_panel(self.data, width),
+                    lambda: tokens_panel(self.records, windows, now, width) if width >= 74 else None,
+                    lambda: activity_panel(self.records, now, width),
+                    lambda: credits_line(self.data)]
+        extras = []
+        for build in sections:
+            try:
+                extra = build()
+            except (AttributeError, TypeError, ValueError, KeyError):
+                continue  # an optional section changed shape; leave it out
+            if extra is not None:
+                extras.append(extra)
+
+        if live:  # drop optional sections that would not fit on screen
+            options = console.options.update(width=width, height=None)
+            height = lambda item: len(console.render_lines(item, options))
+            room = console.height - sum(map(height, top)) - height(footer) - 1
+            fitting = []
+            for item in extras:
+                if height(item) <= room:
+                    fitting.append(item)
+                    room -= height(item)
+            if len(fitting) < len(extras):
+                footer.append("\n enlarge the window to see more detail", style=MUTED)
+            extras = fitting
+
+        return Group(*top, *extras, footer)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Live dashboard for your Claude plan usage.")
+    parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
+    parser.add_argument("-i", "--interval", type=int, default=60,
+                        help="seconds between API polls (default 60, minimum 30)")
+    parser.add_argument("--json", action="store_true", help="print the raw API response")
+    args = parser.parse_args()
+
+    if args.json:
+        try:
+            print(json.dumps(fetch_usage(), indent=2))
+        except UsageError as error:
+            raise SystemExit(str(error))
+        return
+
+    console = Console()
+    dashboard = Dashboard(max(30, args.interval))
+    try:
+        with console.status("Reading your usage…"):
+            dashboard.poll()
+        if args.once or not console.is_terminal:
+            console.print(dashboard.render(console))
+            raise SystemExit(1 if dashboard.error else 0)
+        with Live(dashboard.render(console, live=True), console=console,
+                  screen=True, auto_refresh=False) as screen:
+            while True:
+                time.sleep(1)
+                if time.monotonic() >= dashboard.next_poll:
+                    dashboard.poll()
+                screen.update(dashboard.render(console, live=True), refresh=True)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
