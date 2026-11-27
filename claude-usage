@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Live terminal dashboard for your Claude plan usage.
 
 Plan percentages come from the same (undocumented) endpoint Claude Code's /usage
@@ -9,18 +9,31 @@ logs on this machine. Credentials are only read, never written or printed.
 import argparse
 import json
 import os
+import select
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from rich import box
-from rich.console import Console, Group
-from rich.live import Live
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
+try:
+    from rich import box
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+except ImportError:
+    raise SystemExit("claude-usage needs `rich`: pip install rich "
+                     "(Debian/Ubuntu: sudo apt install python3-rich)")
+
+try:
+    import termios
+    import tty
+except ImportError:  # no single-key controls without a Unix terminal
+    termios = tty = None
 
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -172,6 +185,38 @@ class LocalLogs:
         return list(merged.values())
 
 
+def demo_usage(now):
+    """Made-up numbers for --demo and screenshots. Touches no files or network."""
+    def limit(group, kind, percent, resets_in):
+        return {"group": group, "kind": kind, "percent": percent,
+                "resets_at": (now + resets_in).isoformat()}
+
+    data = {
+        "limits": [
+            limit("session", "session", 62, timedelta(hours=2, minutes=41)),
+            limit("weekly", "weekly_all", 41, timedelta(days=2, hours=9)),
+        ],
+        "seven_day_breakdown": {"rows": [
+            {"display_name": "Claude Code", "percent": 68},
+            {"display_name": "Chats", "percent": 22},
+            {"display_name": "Cowork", "percent": 10},
+        ]},
+        "spend": {"enabled": True,
+                  "used": {"amount_minor": 340, "exponent": 2, "currency": "USD"},
+                  "limit": {"amount_minor": 2000, "exponent": 2, "currency": "USD"}},
+    }
+    records = []
+    for i in range(520):  # deterministic: busy spells with quiet gaps
+        age = timedelta(minutes=(i * 37) % (7 * 24 * 60))
+        if 7 <= (age.total_seconds() // 3600) % 24 < 15:
+            continue
+        model = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")[i % 7 % 3]
+        busy = (3, 5, 2, 8, 6, 1, 4)[age.days % 7]  # some days heavier than others
+        records.append((now - age, model, 40 + i % 90, (300 + (i * 7919) % 2600) * busy // 4,
+                        1500 + (i * 31) % 4000, 40000 + (i * 977) % 90000))
+    return data, records
+
+
 # ── drawing ─────────────────────────────────────────────────────────────────
 
 def blend(a, b, t):
@@ -286,7 +331,7 @@ def breakdown_panel(data, width):
         table.add_row(row.get("display_name") or row.get("key"),
                       Text("━" * max(1, round(row["percent"] / 100 * (width - 28))), style=ACCENT),
                       f"{row['percent']:.0f}%")
-    return Panel(table, title="[bold]Where this week's usage went", title_align="left",
+    return Panel(table, title="[bold #c8ccd4]Where this week's usage went", title_align="left",
                  border_style=TRACK, width=width)
 
 
@@ -328,7 +373,7 @@ def tokens_panel(records, windows, now, width):
                           *map(compact_number, row[:4]), str(row[4]))
     if empty and not records:
         return None
-    return Panel(table, title="[bold]Claude Code tokens · this machine only", title_align="left",
+    return Panel(table, title="[bold #c8ccd4]Claude Code tokens · this machine only", title_align="left",
                  border_style=TRACK, width=width)
 
 
@@ -352,8 +397,33 @@ def activity_panel(records, now, width):
         else:
             line.append("·", style=TRACK)
     axis = Text("24h ago" + " " * (slots - 10) + "now", style=MUTED)
-    return Panel(Group(line, axis), title="[bold]Activity · output tokens", title_align="left",
+    return Panel(Group(line, axis), title="[bold #c8ccd4]Activity · output tokens", title_align="left",
                  border_style=TRACK, width=width)
+
+
+def daily_panel(records, now, width):
+    """Output tokens for each of the last seven local days."""
+    today = now.astimezone().date()
+    days = {today - timedelta(days=n): 0 for n in range(6, -1, -1)}
+    for when, _model, _input, output, *_ in records:
+        day = when.astimezone().date()
+        if day in days:
+            days[day] += output
+    peak = max(days.values())
+    if not peak:
+        return None
+    room = width - 26
+    table = Table.grid(padding=(0, 2))
+    table.add_column(width=9, no_wrap=True)
+    table.add_column(width=room)
+    table.add_column(justify="right", width=7)
+    for day, value in days.items():
+        length = max(1, round(value / peak * room)) if value else 0
+        table.add_row(Text("Today" if day == today else day.strftime("%a %d"),
+                           style="bold" if day == today else MUTED),
+                      Text("▇" * length, style=ACCENT), compact_number(value))
+    return Panel(table, title="[bold #c8ccd4]Last 7 days · output tokens, this machine",
+                 title_align="left", border_style=TRACK, width=width)
 
 
 def money(amount):
@@ -374,18 +444,32 @@ def credits_line(data):
 
 
 class Dashboard:
-    def __init__(self, interval):
+    def __init__(self, interval, demo=False, compact=False):
         self.interval = interval
+        self.demo = demo
+        self.compact = compact
         self.logs = LocalLogs()
         self.data = {}
         self.records = []
+        self.plan = ""
         self.error = None
         self.updated = None
         self.next_poll = 0
+        self.worker = None
 
     def poll(self):
         wait = self.interval
+        self.next_poll = time.monotonic() + wait
+        if self.demo:
+            self.data, self.records = demo_usage(datetime.now(timezone.utc))
+            self.plan, self.updated = "Demo data", datetime.now()
+            return
         try:
+            cred = read_credentials()
+            plan = (cred.get("subscriptionType") or "").title()
+            tier = (cred.get("rateLimitTier") or "").rsplit("_", 1)[-1]
+            if plan:
+                self.plan = f"{plan} {tier} plan" if tier.endswith("x") else f"{plan} plan"
             self.data = fetch_usage()
             self.updated = datetime.now()
             self.error = None
@@ -394,6 +478,16 @@ class Dashboard:
             wait = max(wait, error.retry_after)
         self.records = self.logs.records()
         self.next_poll = time.monotonic() + wait
+
+    @property
+    def busy(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def poll_in_background(self):
+        """Keeps the countdowns moving while the network is slow."""
+        if not self.busy:
+            self.worker = threading.Thread(target=self.poll, daemon=True)
+            self.worker.start()
 
     def render(self, console, live=False):
         now = datetime.now(timezone.utc)
@@ -404,15 +498,8 @@ class Dashboard:
             windows = []
 
         header = Text.assemble((" ✻ Claude usage", f"bold {ACCENT}"))
-        try:
-            cred = read_credentials()
-            plan = (cred.get("subscriptionType") or "").title()
-            tier = (cred.get("rateLimitTier") or "").rsplit("_", 1)[-1]
-            if tier.endswith("x"):
-                plan += f" {tier}"
-            header.append(f"   {plan} plan" if plan else "", style=MUTED)
-        except UsageError:
-            pass
+        if self.plan:
+            header.append(f"   {self.plan}", style=MUTED)
 
         top = [header]
         if self.error:
@@ -425,15 +512,18 @@ class Dashboard:
         status = f" updated {self.updated:%H:%M:%S}" if self.updated else " no plan data yet"
         if live:
             left = max(0, int(self.next_poll - time.monotonic()))
-            status += f" · next in {left}s · Ctrl-C to quit"
+            status += " · refreshing…" if self.busy else f" · next in {left}s"
         footer = Text(status + "   ┃ = time elapsed", style=MUTED)
+        if live:
+            footer.append("\n q quit · r refresh · c compact/full", style=MUTED)
 
         sections = [lambda: breakdown_panel(self.data, width),
                     lambda: tokens_panel(self.records, windows, now, width) if width >= 74 else None,
+                    lambda: daily_panel(self.records, now, width),
                     lambda: activity_panel(self.records, now, width),
                     lambda: credits_line(self.data)]
         extras = []
-        for build in sections:
+        for build in [] if self.compact else sections:
             try:
                 extra = build()
             except (AttributeError, TypeError, ValueError, KeyError):
@@ -457,36 +547,63 @@ class Dashboard:
         return Group(*top, *extras, footer)
 
 
+def run_live(console, dashboard):
+    keys = termios is not None and sys.stdin.isatty()
+    saved = termios.tcgetattr(sys.stdin) if keys else None
+    try:
+        if keys:
+            tty.setcbreak(sys.stdin.fileno())
+        with Live(dashboard.render(console, live=True), console=console,
+                  screen=True, auto_refresh=False) as screen:
+            while True:
+                if keys and select.select([sys.stdin], [], [], 1)[0]:
+                    key = os.read(sys.stdin.fileno(), 1).lower()
+                    if key in (b"q", b""):
+                        return
+                    if key == b"r":
+                        # Manual refreshes must not get round a rate-limit back-off.
+                        recent = dashboard.updated and (datetime.now() - dashboard.updated).seconds < 10
+                        if not recent and "Rate limited" not in (dashboard.error or ""):
+                            dashboard.poll_in_background()
+                    if key == b"c":
+                        dashboard.compact = not dashboard.compact
+                elif not keys:
+                    time.sleep(1)
+                if time.monotonic() >= dashboard.next_poll:
+                    dashboard.poll_in_background()
+                screen.update(dashboard.render(console, live=True), refresh=True)
+    finally:
+        if keys:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Live dashboard for your Claude plan usage.")
     parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
     parser.add_argument("-i", "--interval", type=int, default=60,
                         help="seconds between API polls (default 60, minimum 30)")
+    parser.add_argument("-c", "--compact", action="store_true", help="show only the limit bars")
+    parser.add_argument("--demo", action="store_true", help="show made-up data, no login needed")
     parser.add_argument("--json", action="store_true", help="print the raw API response")
     args = parser.parse_args()
 
     if args.json:
         try:
-            print(json.dumps(fetch_usage(), indent=2))
+            data = demo_usage(datetime.now(timezone.utc))[0] if args.demo else fetch_usage()
+            print(json.dumps(data, indent=2))
         except UsageError as error:
             raise SystemExit(str(error))
         return
 
     console = Console()
-    dashboard = Dashboard(max(30, args.interval))
+    dashboard = Dashboard(max(30, args.interval), demo=args.demo, compact=args.compact)
     try:
         with console.status("Reading your usage…"):
             dashboard.poll()
         if args.once or not console.is_terminal:
             console.print(dashboard.render(console))
             raise SystemExit(1 if dashboard.error else 0)
-        with Live(dashboard.render(console, live=True), console=console,
-                  screen=True, auto_refresh=False) as screen:
-            while True:
-                time.sleep(1)
-                if time.monotonic() >= dashboard.next_poll:
-                    dashboard.poll()
-                screen.update(dashboard.render(console, live=True), refresh=True)
+        run_live(console, dashboard)
     except KeyboardInterrupt:
         pass
 
