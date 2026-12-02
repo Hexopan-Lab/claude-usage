@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import select
+import subprocess
 import sys
 import threading
 import time
@@ -58,7 +59,16 @@ def read_credentials():
     try:
         return json.loads((CLAUDE_DIR / ".credentials.json").read_text())["claudeAiOauth"]
     except (OSError, ValueError, KeyError):
-        raise UsageError("No Claude login found. Run `claude` and sign in.")
+        pass
+    if sys.platform == "darwin":  # macOS keeps the login in the Keychain
+        try:
+            out = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                capture_output=True, text=True, timeout=10, check=True).stdout
+            return json.loads(out)["claudeAiOauth"]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            pass
+    raise UsageError("No Claude login found. Run `claude` and sign in.")
 
 
 def fetch_usage():
