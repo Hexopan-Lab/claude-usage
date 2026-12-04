@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live terminal dashboard for your Claude plan usage.
+"""Live terminal dashboard for your Claude plan usage, in five views.
 
 Plan percentages come from the same (undocumented) endpoint Claude Code's /usage
 uses, so it may change without notice. Token counts come from local Claude Code
@@ -16,14 +16,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
-    from rich import box
     from rich.console import Console, Group
     from rich.live import Live
-    from rich.panel import Panel
+    from rich.padding import Padding
     from rich.table import Table
     from rich.text import Text
 except ImportError:
@@ -37,14 +37,24 @@ except ImportError:  # no single-key controls without a Unix terminal
     termios = tty = None
 
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "claude-usage"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 SESSION = timedelta(hours=5)
 WEEK = timedelta(days=7)
+VIEWS = ("overview", "limits", "models", "activity", "projects")
 
-ACCENT = "#d97757"
+ACCENT = "#d97757"   # brand colour: chrome and single-series charts
+INK = "#e6e8ec"
 MUTED = "#8a8f98"
 TRACK = "#3a3d45"
-GREEN, YELLOW, RED = (80, 200, 120), (240, 190, 60), (235, 80, 80)
+# Status colours are reserved for limit state and always come with an icon and words.
+GOOD, WARNING, SERIOUS, CRITICAL = "#0aac23", "#fbb315", "#f18a59", "#dc3c3d"
+# Categorical colours for models, in a fixed colour-blind-safe order.
+SERIES = ("#338ced", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef")
+OTHER = "#6b7078"
+FAMILIES = ("fable", "opus", "sonnet", "haiku")
+
+Record = namedtuple("Record", "when model input output cache_write cache_read project session")
 
 
 # ── data ────────────────────────────────────────────────────────────────────
@@ -98,44 +108,69 @@ def parse_time(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
         return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def number(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def limit_windows(data):
-    """Normalise the response into a list of {title, percent, resets, length}."""
+    """Normalise the response into a list of limit windows.
+
+    The API leaves the 5-hour session out entirely when no session is running
+    (after a reset, or before the first message), so a placeholder is added:
+    the session never silently disappears from the screen.
+    """
     windows = []
-    for item in data.get("limits") or []:
+    shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or []
+              if isinstance(s, dict)}
+    for index, item in enumerate(data.get("limits") or []):
+        if not isinstance(item, dict):
+            continue
         session = item.get("group") == "session"
         scope = item.get("scope") or {}
         name = (scope.get("model") or {}).get("display_name") or scope.get("surface")
+        kind = item.get("kind") or item.get("group") or "limit"
         if session:
-            title = "5-hour session"
-        elif item.get("kind") == "weekly_all":
-            title = "Weekly · all models"
+            title, key = "5-hour session", "session"
+        elif kind == "weekly_all":
+            title, key = "Weekly · all models", "weekly_all"
         else:
-            title = f"Weekly · {name or item.get('kind')}"
+            title, key = f"Weekly · {name or kind}", f"{kind}:{name or ''}"
+        precise = item.get("percent_precise")
         windows.append({
-            "title": title,
-            "percent": float(item.get("percent") or 0),
+            "key": key, "title": title, "session": session,
+            "percent": number(item.get("percent") if precise is None else precise),
             "resets": parse_time(item.get("resets_at")),
             "length": SESSION if session else WEEK,
+            "share": shares.get(index),
         })
-    if windows:
-        return windows
-    for key, title, length in (("five_hour", "5-hour session", SESSION),
-                               ("seven_day", "Weekly · all models", WEEK),
-                               ("seven_day_opus", "Weekly · Opus", WEEK),
-                               ("seven_day_sonnet", "Weekly · Sonnet", WEEK)):
-        item = data.get(key)
-        if item:
-            windows.append({
-                "title": title,
-                "percent": float(item.get("utilization") or 0),
-                "resets": parse_time(item.get("resets_at")),
-                "length": length,
-            })
+    if not windows:
+        for key, title, length in (("five_hour", "5-hour session", SESSION),
+                                   ("seven_day", "Weekly · all models", WEEK),
+                                   ("seven_day_opus", "Weekly · Opus", WEEK),
+                                   ("seven_day_sonnet", "Weekly · Sonnet", WEEK)):
+            item = data.get(key)
+            if isinstance(item, dict):
+                precise = item.get("utilization_precise")
+                windows.append({
+                    "key": "session" if length == SESSION else key, "title": title,
+                    "session": length == SESSION,
+                    "percent": number(item.get("utilization") if precise is None else precise),
+                    "resets": parse_time(item.get("resets_at")),
+                    "length": length, "share": None,
+                })
+    if windows and not any(w["session"] for w in windows):
+        windows.insert(0, {"key": "session", "title": "5-hour session", "session": True,
+                           "percent": 0.0, "resets": None, "length": SESSION,
+                           "share": None, "missing": True})
     return windows
 
 
@@ -159,6 +194,8 @@ class LocalLogs:
                     usage = message["usage"]
                     when = parse_time(entry["timestamp"])
                     key = (message.get("id"), entry.get("requestId"))
+                    project = Path(entry.get("cwd") or path.parent.name).name or "unknown"
+                    session = entry.get("sessionId") or path.stem
                     parts = [(message.get("model"), usage)]
                     # Advisor calls are billed separately from the main reply.
                     parts += [(i.get("model"), i) for i in usage.get("iterations") or []
@@ -167,12 +204,13 @@ class LocalLogs:
                         if not when or not model or model == "<synthetic>":
                             continue
                         # One reply spans several lines; the last one wins.
-                        records[key + (index,)] = (
+                        records[key + (index,)] = Record(
                             when, model,
                             u.get("input_tokens") or 0,
                             u.get("output_tokens") or 0,
                             u.get("cache_creation_input_tokens") or 0,
                             u.get("cache_read_input_tokens") or 0,
+                            project, session,
                         )
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
@@ -195,62 +233,214 @@ class LocalLogs:
         return list(merged.values())
 
 
+class History:
+    """Limit percentages over time: (timestamp, percent, reset timestamp) per limit.
+
+    Kept in ~/.cache/claude-usage/history.jsonl (percentages only) so the burn
+    rate, the trend line and early-reset detection survive a restart.
+    """
+
+    KEEP = (WEEK + timedelta(days=1)).total_seconds()
+
+    def __init__(self, path=None):
+        self.path = path
+        self.samples = {}
+        if not path:
+            return
+        lines = 0
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    lines += 1
+                    try:
+                        s = json.loads(line)
+                        if s["t"] >= time.time() - self.KEEP:
+                            self.samples.setdefault(s["k"], []).append(
+                                (float(s["t"]), float(s["p"]), s.get("r")))
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            return
+        for series in self.samples.values():
+            series.sort()
+        if lines > 20000:  # keep the file small
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    for key, series in self.samples.items():
+                        for t, p, r in series:
+                            handle.write(json.dumps({"t": t, "k": key, "p": p, "r": r}) + "\n")
+            except OSError:
+                pass
+
+    def add(self, windows, now):
+        t = now.timestamp()
+        fresh = []
+        for w in windows:
+            if w.get("missing"):
+                continue
+            r = w["resets"].timestamp() if w["resets"] else None
+            series = self.samples.setdefault(w["key"], [])
+            last = series[-1] if series else None
+            if last and last[1] == w["percent"] and last[2] == r and t - last[0] < 600:
+                continue
+            series.append((t, w["percent"], r))
+            fresh.append({"t": round(t), "k": w["key"], "p": w["percent"], "r": r})
+        if fresh and self.path:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.writelines(json.dumps(s) + "\n" for s in fresh)
+            except OSError:
+                pass
+
+    def since(self, key, start):
+        return [s for s in self.samples.get(key, ()) if s[0] >= start]
+
+    def early_reset(self, key, start):
+        """When the limit last dropped while its window was still running, if ever."""
+        found, previous = None, None
+        for t, p, r in self.since(key, start):
+            if previous and p <= previous[1] - 3 and previous[2] and previous[2] > t:
+                found = t
+            previous = (t, p, r)
+        return found
+
+    def rate(self, key, now, since, lookback):
+        """Recent burn rate in points per hour, or None without enough samples."""
+        series = self.since(key, since)
+        if not series:
+            return None
+        cutoff = now - lookback
+        older = [s for s in series if s[0] <= cutoff]
+        first = older[-1] if older else series[0]
+        hours = (now - max(first[0], cutoff)) / 3600
+        if hours < lookback / 3600 / 4:
+            return None
+        return max(0.0, series[-1][1] - first[1]) / hours
+
+
+def analyse(window, now, history):
+    """Work out the state, pace and projection of one limit window."""
+    a = dict(window, state="active", elapsed=None, gap=None, rate=None, recent=False,
+             full_in=None, at_reset=None, early=None, since=None)
+    resets, length = window["resets"], window["length"]
+    if window.get("missing"):
+        a["state"] = "missing"
+    elif resets is None:
+        a["state"] = "idle"
+    elif resets <= now:
+        a["state"], a["percent"] = "reset", 0.0  # the old number no longer applies
+    if a["state"] != "active":
+        return a
+    percent = window["percent"]
+    start = resets - length
+    early = history.early_reset(window["key"], start.timestamp()) if history else None
+    since = datetime.fromtimestamp(early, timezone.utc) if early else start
+    a["early"], a["since"] = (since if early else None), since
+    elapsed = max(0.0, min(1.0, (now - since) / (resets - since)))
+    a["elapsed"], a["gap"] = elapsed, percent - elapsed * 100
+    hours_gone = (now - since).total_seconds() / 3600
+    hours_left = (resets - now).total_seconds() / 3600
+    rate = None
+    if history:
+        lookback = 3600 if window["session"] else 86400
+        rate = history.rate(window["key"], now.timestamp(), since.timestamp(), lookback)
+    if rate is not None:
+        a["recent"] = True
+    elif elapsed >= 0.1 and hours_gone > 0:  # early in a window the average is just noise
+        rate = percent / hours_gone
+    a["rate"] = rate
+    if rate is not None and percent < 100:
+        if rate > 0 and (100 - percent) / rate < hours_left:
+            a["full_in"] = timedelta(hours=(100 - percent) / rate)
+        else:
+            a["at_reset"] = percent + rate * hours_left
+    return a
+
+
 def demo_usage(now):
     """Made-up numbers for --demo and screenshots. Touches no files or network."""
-    def limit(group, kind, percent, resets_in):
-        return {"group": group, "kind": kind, "percent": percent,
+    def limit(group, kind, percent, resets_in, scope=None):
+        return {"group": group, "kind": kind, "percent": round(percent),
+                "percent_precise": percent, "scope": scope,
                 "resets_at": (now + resets_in).isoformat()}
 
     data = {
         "limits": [
-            limit("session", "session", 62, timedelta(hours=2, minutes=41)),
-            limit("weekly", "weekly_all", 41, timedelta(days=2, hours=9)),
+            limit("session", "session", 62.4, timedelta(hours=2, minutes=41)),
+            limit("weekly", "weekly_all", 41.3, timedelta(days=2, hours=9)),
+            limit("weekly", "weekly_scoped", 18.2, timedelta(days=2, hours=9),
+                  {"model": {"display_name": "Fable"}}),
         ],
+        "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 9,
+                                  "allowance_percent_of_weekly": 50}],
         "seven_day_breakdown": {"rows": [
-            {"display_name": "Claude Code", "percent": 68},
-            {"display_name": "Chats", "percent": 22},
-            {"display_name": "Cowork", "percent": 10},
+            {"display_name": "Claude Code", "percent": 68, "percent_of_limit": 28},
+            {"display_name": "Chats", "percent": 22, "percent_of_limit": 9},
+            {"display_name": "Cowork", "percent": 10, "percent_of_limit": 4},
         ]},
         "spend": {"enabled": True,
                   "used": {"amount_minor": 340, "exponent": 2, "currency": "USD"},
                   "limit": {"amount_minor": 2000, "exponent": 2, "currency": "USD"}},
     }
+    projects = ("storefront-api", "mobile-app", "design-system", "data-pipeline", "docs-site")
+    models = ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
     records = []
-    for i in range(520):  # deterministic: busy spells with quiet gaps
+    for i in range(700):  # deterministic: busy spells with quiet gaps
         age = timedelta(minutes=(i * 37) % (7 * 24 * 60))
         if 7 <= (age.total_seconds() // 3600) % 24 < 15:
             continue
-        model = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")[i % 7 % 3]
+        model = models[(0, 0, 1, 2, 2, 2, 3)[i % 7]]
         busy = (3, 5, 2, 8, 6, 1, 4)[age.days % 7]  # some days heavier than others
-        records.append((now - age, model, 40 + i % 90, (300 + (i * 7919) % 2600) * busy // 4,
-                        1500 + (i * 31) % 4000, 40000 + (i * 977) % 90000))
-    return data, records
+        project = projects[(i * i + age.days) % 11 % len(projects)]
+        records.append(Record(now - age, model, 40 + i % 90,
+                              (300 + (i * 7919) % 2600) * busy // 4,
+                              1500 + (i * 31) % 4000, 40000 + (i * 977) % 90000,
+                              project, f"{project}-{age.days}-{i % 3}"))
+    history = History()
+    for w in limit_windows(data):
+        start = w["resets"] - w["length"]
+        steps = 60
+        for n in range(steps + 1):
+            t = start + (now - start) * n / steps
+            curve = (n / steps) ** (1.6 if w["session"] else 0.9)
+            history.samples.setdefault(w["key"], []).append(
+                (t.timestamp(), round(w["percent"] * max(0.0, min(1.0, curve)), 1) if n < steps
+                 else w["percent"], w["resets"].timestamp()))
+    return data, records, history
 
 
-# ── drawing ─────────────────────────────────────────────────────────────────
+# ── drawing helpers ─────────────────────────────────────────────────────────
 
 def blend(a, b, t):
+    a, b = (tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (a, b))
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
 
 
-def heat(fraction):
-    if fraction < 0.6:
-        return blend(GREEN, YELLOW, fraction / 0.6)
-    return blend(YELLOW, RED, min(1, (fraction - 0.6) / 0.35))
+def status(percent):
+    """Colour, icon and word for how full a limit is."""
+    if percent >= 100:
+        return CRITICAL, "■", "limit reached"
+    if percent >= 90:
+        return CRITICAL, "▲", "nearly full"
+    if percent >= 75:
+        return SERIOUS, "▲", "high"
+    if percent >= 50:
+        return WARNING, "●", "moderate"
+    return GOOD, "●", "plenty left"
 
 
-def bar(percent, width, elapsed=None):
-    """Gradient bar with 1/8-cell precision and an optional pace marker."""
+def meter(percent, width, color, marker=None):
+    """Bar with 1/8-cell precision and an optional time-elapsed marker."""
     filled = max(0.0, min(100.0, percent)) / 100 * width
     if percent > 0:
         filled = max(filled, 0.125)
-    marker = None if elapsed is None else min(width - 1, int(elapsed * width))
+    mark = None if marker is None else min(width - 1, int(marker * width))
     text = Text()
     for cell in range(width):
-        color = heat(cell / max(1, width - 1))
         amount = max(0.0, min(1.0, filled - cell))
         eighths = int(amount * 8 + 0.5)
-        if cell == marker:
+        if cell == mark:
             text.append("┃", style=f"bold white on {color if amount >= 0.5 else TRACK}")
         elif eighths >= 8:
             text.append("█", style=color)
@@ -261,179 +451,203 @@ def bar(percent, width, elapsed=None):
     return text
 
 
-def duration(delta):
-    seconds = max(0, int(delta.total_seconds()))
-    days, seconds = divmod(seconds, 86400)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
+def stacked(parts, width, total=None):
+    """One bar split into coloured segments, with a hairline gap between them."""
+    total = total or sum(v for v, _ in parts)
+    text = Text()
+    if total <= 0 or width <= 0:
+        return text
+    done = position = 0.0
+    for value, color in parts:
+        done += value
+        end = round(done / total * width)
+        length = int(end - position)
+        position = end
+        if length > 0:
+            text.append("█" * (length - 1) + "▉", style=color)
+    return text
+
+
+def columns(values, height, color):
+    """Column chart, several rows tall with 1/8-row precision."""
+    peak = max(values) if values else 0
+    rows = []
+    for row in range(height - 1, -1, -1):
+        line = Text()
+        for value in values:
+            level = max(1, round(value / peak * height * 8)) if value and peak else 0
+            cell = max(0, min(8, level - row * 8))
+            if cell:
+                line.append(" ▁▂▃▄▅▆▇█"[cell], style=color)
+            else:
+                line.append("·" if row == 0 else " ", style=TRACK)
+        rows.append(line)
+    return rows
+
+
+def spark(values, color, peak=None):
+    peak = peak or (max(values) if values else 0)
+    line = Text()
+    for value in values:
+        if value and peak:
+            line.append("▁▂▃▄▅▆▇█"[min(7, int(value / peak * 8))], style=color)
+        else:
+            line.append("·", style=TRACK)
+    return line
+
+
+DIGITS = {
+    "0": ("█▀█", "█ █", "▀▀▀"), "1": ("▀█ ", " █ ", "▀▀▀"), "2": ("▀▀█", "█▀▀", "▀▀▀"),
+    "3": ("▀▀█", " ▀█", "▀▀▀"), "4": ("█ █", "▀▀█", "  ▀"), "5": ("█▀▀", "▀▀█", "▀▀▀"),
+    "6": ("█▀▀", "█▀█", "▀▀▀"), "7": ("▀▀█", "  █", "  ▀"), "8": ("█▀█", "█▀█", "▀▀▀"),
+    "9": ("█▀█", "▀▀█", "▀▀▀"), "%": ("▀ ▄", "▄▀ ", "  ▀"),
+}
+
+
+def big(text, color):
+    return Text("\n").join(Text(" ".join(DIGITS[ch][row] for ch in text), style=f"bold {color}")
+                           for row in range(3))
+
+
+def heading(title, width, right=None):
+    line = Text.assemble((title, f"bold {INK}"), " ")
+    tail = Text.assemble(" ", right) if right else Text()
+    line.append("─" * max(2, width - line.cell_len - tail.cell_len), style=TRACK)
+    line.append_text(tail)
+    line.no_wrap, line.overflow = True, "ellipsis"
+    return line
+
+
+def split_row(left, right):
+    grid = Table.grid(expand=True)
+    grid.add_column(no_wrap=True, overflow="ellipsis")
+    grid.add_column(justify="right", no_wrap=True)
+    grid.add_row(left, right)
+    return grid
+
+
+def duration(delta, seconds=True):
+    total = max(0, int(delta.total_seconds()))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
     if days:
         return f"{days}d {hours}h {minutes:02}m"
     if hours:
-        return f"{hours}h {minutes:02}m {seconds:02}s"
-    return f"{minutes}m {seconds:02}s"
+        return f"{hours}h {minutes:02}m {secs:02}s" if seconds else f"{hours}h {minutes:02}m"
+    return f"{minutes}m {secs:02}s" if seconds else f"{minutes}m"
 
 
-def window_panel(window, now, width):
-    percent, resets, length = window["percent"], window["resets"], window["length"]
-    color = heat(percent / 100)
-    inner = width - 4
-    elapsed = None
-    if resets and resets > now:
-        elapsed = max(0.0, min(1.0, 1 - (resets - now) / length))
-
-    head = Table.grid(expand=True)
-    head.add_column()
-    head.add_column(justify="right")
-    head.add_row(
-        Text.assemble((f"{percent:.0f}%", f"bold {color}"), (" used", MUTED)),
-        Text.assemble((f"{max(0, 100 - percent):.0f}%", "bold"), (" left", MUTED)),
-    )
-
-    if resets is None:
-        when = Text("Not started. The timer begins with your next message.", style=MUTED)
-        pace = Text("")
-    elif resets <= now:
-        when = Text("Window has reset, waiting for fresh numbers…", style=YELLOW)
-        pace = Text("")
-    else:
-        local = (resets + timedelta(seconds=30)).astimezone()  # nearest minute
-        clock = local.strftime("%H:%M" if local.date() == now.astimezone().date()
-                               else "%a %d %b %H:%M")
-        when = Text.assemble(("⏱ resets in ", MUTED), (duration(resets - now), "bold"),
-                             ("  at ", MUTED), (clock, "bold"))
-        gap = percent - elapsed * 100
-        if percent >= 100:
-            pace = Text("● Limit reached", style=f"bold {heat(1)}")
-        elif gap < -5:
-            pace = Text(f"▼ {-gap:.0f} pts under pace · {elapsed:.0%} of window gone",
-                        style=heat(0))
-        elif gap <= 5:
-            pace = Text(f"● On pace · {elapsed:.0%} of window gone", style=heat(0))
-        else:
-            pace = Text(f"▲ {gap:.0f} pts ahead of pace · {elapsed:.0%} of window gone",
-                        style=heat(0.6))
-        # A projection from the first few minutes of a window is just noise.
-        if elapsed >= 0.1 and 0 < percent < 100:
-            rate = percent / (length * elapsed).total_seconds()
-            full_in = timedelta(seconds=(100 - percent) / rate)
-            if now + full_in < resets:
-                pace.append(f" · full in ~{duration(full_in)}", style=f"bold {heat(1)}")
-            else:
-                pace.append(f" · ~{percent / elapsed:.0f}% at reset", style=MUTED)
-
-    return Panel(
-        Group(head, bar(percent, inner, elapsed), when, *([pace] if pace.plain else [])),
-        title=Text(window["title"], style="bold"), title_align="left",
-        border_style=color, box=box.ROUNDED, width=width,
-    )
+def clock(when, now):
+    local = (when + timedelta(seconds=30)).astimezone()  # nearest minute
+    return local.strftime("%H:%M" if local.date() == now.astimezone().date() else "%a %d %b %H:%M")
 
 
-def breakdown_panel(data, width):
-    rows = (data.get("seven_day_breakdown") or {}).get("rows") or []
-    rows = [r for r in rows if r.get("percent")]
-    if not rows:
-        return None
-    table = Table.grid(padding=(0, 2))
-    table.add_column(width=14, no_wrap=True)
-    table.add_column()
-    table.add_column(justify="right", width=4)
-    for row in sorted(rows, key=lambda r: -r["percent"]):
-        table.add_row(row.get("display_name") or row.get("key"),
-                      Text("━" * max(1, round(row["percent"] / 100 * (width - 28))), style=ACCENT),
-                      f"{row['percent']:.0f}%")
-    return Panel(table, title="[bold #c8ccd4]Where this week's usage went", title_align="left",
-                 border_style=TRACK, width=width)
+def ago(delta):
+    minutes = int(delta.total_seconds() // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes}m ago"
+    if minutes < 1440:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // 1440}d ago"
 
 
 def compact_number(value):
     for limit, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
         if value >= limit:
             return f"{value / limit:.1f}{suffix}"
-    return str(value)
+    return str(int(value))
+
+
+def percent_text(value):
+    return f"{value:.0f}%" if value == int(value) or value >= 100 else f"{value:.1f}%"
+
+
+def short_model(model):
+    return model.removeprefix("claude-")
+
+
+def model_colors(records):
+    """A fixed colour per model: it follows the model, never its rank."""
+    def order(model):
+        name = short_model(model)
+        family = next((i for i, f in enumerate(FAMILIES) if name.startswith(f)), len(FAMILIES))
+        return family, name
+    names = sorted({r.model for r in records}, key=order)
+    return {name: SERIES[i] if i < len(SERIES) else OTHER for i, name in enumerate(names)}
+
+
+def legend(items, width):
+    """Colour key that wraps between items, never inside one."""
+    line, used = Text(), 0
+    for label, color in items:
+        need = len(label) + 2
+        if used and used + 3 + need > width:
+            line.append("\n")
+            used = 0
+        elif used:
+            line.append("   ")
+            used += 3
+        line.append("■ ", style=color)
+        line.append(label, style=MUTED)
+        used += need
+    return line
 
 
 def window_start(windows, length, now):
     for w in windows:
-        if w["length"] == length and w["resets"] and w["resets"] > now:
-            return w["resets"] - length
+        if w["length"] == length and w["state"] == "active":
+            return w["since"] if w["early"] else w["resets"] - length
     return now - length
 
 
-def tokens_panel(records, windows, now, width):
-    table = Table(box=box.SIMPLE_HEAD, show_edge=False, expand=True,
-                  header_style=MUTED, padding=(0, 1))
-    for name in ("Model", "Input", "Output", "Cache write", "Cache read", "Msgs"):
-        table.add_column(name, justify="left" if name == "Model" else "right", no_wrap=True)
-    empty = True
-    for label, length in (("This 5-hour window", SESSION), ("This week", WEEK)):
-        start = window_start(windows, length, now)
-        totals = {}
-        for when, model, *counts in records:
-            if when >= start:
-                row = totals.setdefault(model, [0, 0, 0, 0, 0])
-                for i, n in enumerate(counts):
-                    row[i] += n
-                row[4] += 1
-        table.add_row(Text(label, style=f"bold {ACCENT}"))
-        if not totals:
-            table.add_row(Text("  nothing yet", style=MUTED))
-        for model, row in sorted(totals.items(), key=lambda kv: -kv[1][1]):
-            empty = False
-            table.add_row("  " + model.removeprefix("claude-"),
-                          *map(compact_number, row[:4]), str(row[4]))
-    if empty and not records:
-        return None
-    return Panel(table, title="[bold #c8ccd4]Claude Code tokens · this machine only", title_align="left",
-                 border_style=TRACK, width=width)
+def session_label(windows):
+    return ("This 5-hour session" if any(w["session"] and w["state"] == "active" for w in windows)
+            else "Last 5 hours")
 
 
-def activity_panel(records, now, width):
-    """Output tokens per time slice over the last 24 hours."""
-    slots = width - 4
-    span = timedelta(hours=24)
-    buckets = [0] * slots
-    for when, _model, _input, output, *_ in records:
-        age = now - when
-        if timedelta(0) <= age < span:
-            buckets[slots - 1 - int(age / span * slots)] += output
-    peak = max(buckets)
-    if not peak:
-        return None
-    line = Text()
-    for value in buckets:
-        if value:
-            level = value / peak
-            line.append("▁▂▃▄▅▆▇█"[min(7, int(level * 8))], style=ACCENT)
-        else:
-            line.append("·", style=TRACK)
-    axis = Text("24h ago" + " " * (slots - 10) + "now", style=MUTED)
-    return Panel(Group(line, axis), title="[bold #c8ccd4]Activity · output tokens", title_align="left",
-                 border_style=TRACK, width=width)
+def pace_line(w):
+    """Icon + words for how usage compares with time passing."""
+    percent = w["percent"]
+    if w["state"] == "missing":
+        return Text("○ No session limit is being reported right now", style=MUTED)
+    if w["state"] == "idle":
+        return Text("○ Not started · the timer begins with your next message", style=MUTED)
+    if w["state"] == "reset":
+        return Text("↺ Window has reset · fetching fresh numbers…", style=WARNING)
+    gap, elapsed = w["gap"], w["elapsed"]
+    if percent >= 100:
+        line = Text("■ Limit reached", style=f"bold {CRITICAL}")
+    elif gap < -5:
+        line = Text.assemble(("▼ ", GOOD), (f"{-gap:.0f} pts under pace", INK))
+    elif gap <= 5:
+        line = Text.assemble(("● ", GOOD), ("on pace", INK))
+    else:
+        line = Text.assemble(("▲ ", WARNING), (f"{gap:.0f} pts ahead of pace", INK))
+    if w["full_in"] is not None:
+        line.append(" · ", style=MUTED)
+        line.append(f"▲ full in ~{duration(w['full_in'], seconds=False)}", style=f"bold {CRITICAL}")
+    elif w["at_reset"] is not None:
+        line.append(f" · ~{min(100, w['at_reset']):.0f}% at reset", style=MUTED)
+    return line
 
 
-def daily_panel(records, now, width):
-    """Output tokens for each of the last seven local days."""
-    today = now.astimezone().date()
-    days = {today - timedelta(days=n): 0 for n in range(6, -1, -1)}
-    for when, _model, _input, output, *_ in records:
-        day = when.astimezone().date()
-        if day in days:
-            days[day] += output
-    peak = max(days.values())
-    if not peak:
-        return None
-    room = width - 26
-    table = Table.grid(padding=(0, 2))
-    table.add_column(width=9, no_wrap=True)
-    table.add_column(width=room)
-    table.add_column(justify="right", width=7)
-    for day, value in days.items():
-        length = max(1, round(value / peak * room)) if value else 0
-        table.add_row(Text("Today" if day == today else day.strftime("%a %d"),
-                           style="bold" if day == today else MUTED),
-                      Text("▇" * length, style=ACCENT), compact_number(value))
-    return Panel(table, title="[bold #c8ccd4]Last 7 days · output tokens, this machine",
-                 title_align="left", border_style=TRACK, width=width)
+def reset_text(w, now, long=False):
+    if w["state"] != "active":
+        return Text("—", style=MUTED)
+    text = Text.assemble(("resets in ", MUTED), (duration(w["resets"] - now), f"bold {INK}"),
+                         (" · ", MUTED), (clock(w["resets"], now), INK))
+    if long:
+        text.append(f" · {w['elapsed']:.0%} of window gone", style=MUTED)
+    return text
+
+
+def breakdown_rows(data):
+    rows = (data.get("seven_day_breakdown") or {}).get("rows") or []
+    rows = [r for r in rows if number(r.get("percent")) > 0]
+    return sorted(rows, key=lambda r: -number(r["percent"]))
 
 
 def money(amount):
@@ -443,49 +657,437 @@ def money(amount):
 
 def credits_line(data):
     spend = data.get("spend") or {}
-    if not spend.get("used") or not spend.get("limit"):
+    extra = data.get("extra_usage") or {}
+    if not spend.get("used"):
         return None
-    state = "on" if spend.get("enabled") else "off"
-    if spend.get("disabled_reason"):
-        state += f" ({spend['disabled_reason'].replace('_', ' ')})"
-    return Text.assemble((" Extra credits ", MUTED), (state, "bold"),
-                         ("  ·  spent ", MUTED), money(spend["used"]),
-                         (" of ", MUTED), money(spend["limit"]))
+    enabled = spend.get("enabled") or extra.get("is_enabled")
+    state = "on" if enabled else "off"
+    reason = spend.get("disabled_reason") or extra.get("disabled_reason")
+    if reason:
+        state += f" ({str(reason).replace('_', ' ')})"
+    line = Text.assemble(("Extra credits ", MUTED), (state, f"bold {INK}"))
+    if spend.get("limit"):
+        line.append_text(Text.assemble(("  ·  spent ", MUTED), (money(spend["used"]), INK),
+                                       (" of ", MUTED), (money(spend["limit"]), INK)))
+    elif enabled or spend["used"].get("amount_minor"):
+        line.append_text(Text.assemble(("  ·  spent ", MUTED), (money(spend["used"]), INK)))
+    return line
+
+
+def totals_by(records, key):
+    totals = {}
+    for r in records:
+        row = totals.setdefault(key(r), [0, 0, 0, 0, 0])
+        row[0] += r.input
+        row[1] += r.output
+        row[2] += r.cache_write
+        row[3] += r.cache_read
+        row[4] += 1
+    return totals
+
+
+# ── views ───────────────────────────────────────────────────────────────────
+# Each view returns a list of sections in display order. The first is always
+# shown; later ones are dropped in the live view when the window is too short.
+
+def breakdown_section(data, width):
+    rows = breakdown_rows(data)
+    if not rows:
+        return None
+    shades = [blend(ACCENT, "#3d2a24", i / max(1, len(rows) - 1) * 0.75) for i in range(len(rows))]
+    bar = stacked([(number(r["percent"]), c) for r, c in zip(rows, shades)], width)
+    labels = []
+    for row, color in zip(rows, shades):
+        label = f"{row.get('display_name') or row.get('key')} {number(row['percent']):.0f}%"
+        if row.get("percent_of_limit") is not None:
+            label += f" ({number(row['percent_of_limit']):.0f}% of limit)"
+        labels.append((label, color))
+    return Group(heading("Where this week's usage went", width), bar, legend(labels, width))
+
+
+def view_overview(d, width):
+    now, sections = d.now, []
+    rows = []
+    for w in d.windows:
+        color = status(w["percent"])[0]
+        if rows:
+            rows.append(Text(""))
+        rows.append(split_row(Text(w["title"], style=f"bold {INK}"), reset_text(w, now)))
+        if w["state"] in ("active", "reset"):
+            rows.append(Text.assemble(meter(w["percent"], width - 8, color, w["elapsed"]),
+                                      (f"{percent_text(w['percent']):>8}", f"bold {INK}")))
+        rows.append(pace_line(w))
+    if rows:
+        sections.append(Group(*rows))
+    if d.compact:
+        return sections
+
+    today = now.astimezone().date()
+    today_records = [r for r in d.records if r.when.astimezone().date() == today]
+    hour = [r for r in d.records if timedelta(0) <= now - r.when < timedelta(hours=1)]
+    if d.records:
+        read = sum(r.cache_read for r in today_records)
+        fresh = sum(r.input + r.cache_write for r in today_records)
+        tiles = Table.grid(expand=True, padding=(0, 1))
+        for _ in range(4):
+            tiles.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        wide = width >= 84
+        cells = (("Output today" if wide else "Out today",
+                  compact_number(sum(r.output for r in today_records))),
+                 ("Output last hour" if wide else "Out last hr",
+                  compact_number(sum(r.output for r in hour))),
+                 ("Messages today" if wide else "Msgs today", str(len(today_records))),
+                 ("Cache hit today" if wide else "Cache hit",
+                  f"{read / (read + fresh):.0%}" if read + fresh else "—"))
+        tiles.add_row(*(Text(label, style=MUTED) for label, _ in cells))
+        tiles.add_row(*(Text(value, style=f"bold {INK}") for _, value in cells))
+        sections.append(Group(heading("Claude Code on this machine", width), tiles))
+
+    buckets = activity_buckets(d.records, now, width)
+    if any(buckets):
+        sections.append(Group(heading("Last 24 hours · output tokens", width),
+                              spark(buckets, ACCENT), hour_axis(now, width)))
+    sections.append(breakdown_section(d.data, width))
+    sections.append(credits_line(d.data))
+    return sections
+
+
+def view_limits(d, width):
+    now, sections = d.now, []
+    side = 17
+    room = width - side
+    for w in d.windows:
+        color, icon, word = status(w["percent"])
+        if w["state"] != "active":
+            color, icon, word = MUTED, "○", {"missing": "no limit reported", "idle": "not started",
+                                             "reset": "just reset"}[w["state"]]
+        lines = []
+        if w["state"] in ("missing", "idle"):
+            sections.append(Group(heading(w["title"], width, Text(f"{icon} {word}", style=color)),
+                                  pace_line(w)))
+            continue
+        if w["state"] in ("active", "reset"):
+            lines.append(Text.assemble(
+                meter(w["percent"], max(10, room - 26), color, w["elapsed"]), "  ",
+                (percent_text(w["percent"]), f"bold {INK}"), (" used · ", MUTED),
+                (percent_text(max(0, 100 - w["percent"])), f"bold {INK}"), (" left", MUTED)))
+        if w["state"] == "active":
+            lines.append(reset_text(w, now, long=True))
+        pace = pace_line(w)
+        if w["state"] == "active" and w["rate"] is not None:
+            source = "last hour" if w["session"] else "last 24h"
+            unit = (f"{w['rate']:.1f} pts/h" if w["session"] else f"{w['rate'] * 24:.1f} pts/day")
+            pace.append(f" · burning {unit} ({source if w['recent'] else 'window average'})",
+                        style=MUTED)
+        lines.append(pace)
+        if w["early"]:
+            lines.append(Text(f"↺ Reset early at {clock(w['early'], now)} · "
+                              "pace is measured from then", style=WARNING))
+        share = w.get("share") or {}
+        if share.get("allowance_percent_of_weekly") is not None:
+            lines.append(Text(f"May use up to {number(share['allowance_percent_of_weekly']):.0f}% of "
+                              f"the weekly limit · {number(share.get('used_percent_of_weekly')):.0f}% "
+                              "used so far", style=MUTED))
+        if w["state"] == "active" and d.history:
+            trend = trend_line(d.history, w, now, min(room - 22, 48))
+            if trend:
+                lines.append(Text.assemble(trend, ("  usage since window start", MUTED)))
+        while len(lines) < 3:
+            lines.append(Text(""))
+        number_text = f"{min(999, w['percent']):.0f}%"
+        grid = Table.grid()
+        grid.add_column(width=side, no_wrap=True)
+        grid.add_column(width=room)
+        grid.add_row(big(number_text, color), Text("\n").join(lines))
+        sections.append(Group(heading(w["title"], width, Text(f"{icon} {word}", style=color)), grid))
+    sections.append(breakdown_section(d.data, width))
+    sections.append(credits_line(d.data))
+    return sections
+
+
+def trend_line(history, w, now, slots):
+    start = w["since"].timestamp()
+    samples = history.since(w["key"], start)
+    if len(samples) < 3 or slots < 8:
+        return None
+    span = max(1.0, now.timestamp() - start)
+    values = [None] * slots
+    for t, p, _ in samples:
+        values[min(slots - 1, int((t - start) / span * slots))] = p
+    last = 0.0
+    for i, value in enumerate(values):  # carry the last reading across gaps
+        last = values[i] = last if value is None else value
+    return spark([max(v, 0.01) for v in values], status(w["percent"])[0], peak=100)
+
+
+def view_models(d, width):
+    colors = model_colors(d.records)
+    sections = []
+    if not d.records:
+        return [Text("No Claude Code activity found on this machine in the last week.", style=MUTED)]
+    for label, length in ((session_label(d.windows), SESSION), ("This week", WEEK)):
+        start = window_start(d.windows, length, d.now)
+        totals = totals_by([r for r in d.records if r.when >= start], lambda r: r.model)
+        ranked = sorted(totals.items(), key=lambda kv: -kv[1][1])
+        output = sum(row[1] for row in totals.values())
+        right = Text(f"{compact_number(output)} output tokens", style=MUTED)
+        if not totals:
+            sections.append(Group(heading(label, width, right), Text("nothing yet", style=MUTED)))
+            continue
+        table = Table.grid(padding=(0, 2), expand=True)
+        table.add_column(no_wrap=True, overflow="ellipsis", ratio=1)
+        names = ["Output", "Share", "Input", "Cache write", "Cache read", "Cache hit", "Msgs"]
+        if width < 84:
+            names = ["Output", "Share", "Cache read", "Msgs"]
+        for _ in names:
+            table.add_column(justify="right", no_wrap=True)
+        table.add_row(Text("Model", style=MUTED), *(Text(n, style=MUTED) for n in names))
+
+        def cells(row):
+            hit = row[3] / (row[0] + row[2] + row[3]) if row[0] + row[2] + row[3] else 0
+            values = {"Output": compact_number(row[1]),
+                      "Share": f"{row[1] / output:.0%}" if output else "—",
+                      "Input": compact_number(row[0]), "Cache write": compact_number(row[2]),
+                      "Cache read": compact_number(row[3]), "Cache hit": f"{hit:.0%}",
+                      "Msgs": str(row[4])}
+            return [values[n] for n in names]
+
+        for model, row in ranked:
+            table.add_row(Text.assemble(("■ ", colors[model]), (short_model(model), INK)),
+                          *(Text(c, style=INK) for c in cells(row)))
+        if len(ranked) > 1:
+            total = [sum(row[i] for row in totals.values()) for i in range(5)]
+            table.add_row(Text("  total", style=MUTED), *(Text(c, style=MUTED) for c in cells(total)))
+        bar = stacked([(row[1], colors[model]) for model, row in ranked], width)
+        sections.append(Group(heading(label, width, right), bar, table))
+    sections.append(Text("Local Claude Code logs only: chats and other devices are not counted.",
+                         style=MUTED))
+    return sections
+
+
+def activity_buckets(records, now, slots):
+    span = timedelta(hours=24)
+    buckets = [0] * slots
+    for r in records:
+        age = now - r.when
+        if timedelta(0) <= age < span:
+            buckets[slots - 1 - int(age / span * slots)] += r.output
+    return buckets
+
+
+def hour_axis(now, slots):
+    """Local clock labels under a 24-hour chart whose right edge is now."""
+    cells = [" "] * slots
+    local = now.astimezone()
+    tick = local.replace(minute=0, second=0, microsecond=0)
+    step = 3 if slots >= 72 else 6
+    while local - tick < timedelta(hours=24):
+        if tick.hour % step == 0:
+            position = slots - 1 - int((local - tick) / timedelta(hours=24) * slots)
+            label = f"{tick.hour:02}:00"
+            if 0 <= position <= slots - len(label) and all(
+                    c == " " for c in cells[max(0, position - 1):position + len(label) + 1]):
+                cells[position:position + len(label)] = label
+        tick -= timedelta(hours=1)
+    return Text("".join(cells), style=MUTED)
+
+
+def view_activity(d, width):
+    now, records = d.now, d.records
+    if not records:
+        return [Text("No Claude Code activity found on this machine in the last week.", style=MUTED)]
+    colors = model_colors(records)
+    sections = []
+
+    buckets = activity_buckets(records, now, width)
+    peak = max(buckets)
+    if peak:
+        per = 24 * 60 / width
+        right = Text(f"peak {compact_number(peak)} per {per:.0f} min", style=MUTED)
+        sections.append(Group(heading("Last 24 hours · output tokens", width, right),
+                              *columns(buckets, 4, ACCENT), hour_axis(now, width)))
+
+    today = now.astimezone().date()
+    days = {today - timedelta(days=n): {} for n in range(6, -1, -1)}
+    for r in records:
+        day = r.when.astimezone().date()
+        if day in days:
+            days[day][r.model] = days[day].get(r.model, 0) + r.output
+    peak = max(sum(v.values()) for v in days.values())
+    if peak:
+        room = width - 20
+        table = Table.grid(padding=(0, 1))
+        table.add_column(width=9, no_wrap=True)
+        table.add_column(width=room, no_wrap=True)
+        table.add_column(justify="right", width=8)
+        for day, by_model in days.items():
+            total = sum(by_model.values())
+            parts = [(by_model[m], colors[m]) for m in colors if by_model.get(m)]
+            length = max(1, round(total / peak * room)) if total else 0
+            table.add_row(Text("Today" if day == today else day.strftime("%a %d"),
+                               style=f"bold {INK}" if day == today else MUTED),
+                          stacked(parts, length), Text(compact_number(total), style=INK))
+        used = [m for m in colors if any(v.get(m) for v in days.values())]
+        sections.append(Group(heading("Last 7 days · output tokens by model", width), table,
+                              legend([(short_model(m), colors[m]) for m in used], width)))
+
+    cell = max(1, min(3, (width - 10) // 24))
+    grid = {day: [0] * 24 for day in days}
+    for r in records:
+        local = r.when.astimezone()
+        if local.date() in grid:
+            grid[local.date()][local.hour] += r.output
+    peak = max(max(row) for row in grid.values())
+    if peak:
+        ramp = [blend("#4a2f27", ACCENT, t) for t in (0, 0.5, 1)] + [blend(ACCENT, "#ffd9c9", 0.6)]
+        lines = [Text.assemble(" " * 10, *(
+            (f"{h:02}".ljust(cell * 6) if cell > 1 else f"{h:02}".ljust(6), MUTED)
+            for h in range(0, 24, 6)))]
+        for day, row in grid.items():
+            line = Text("Today".ljust(10) if day == today else day.strftime("%a %d").ljust(10),
+                        style=f"bold {INK}" if day == today else MUTED)
+            for value in row:
+                if value:
+                    level = min(3, int((value / peak) ** 0.5 * 4))
+                    line.append("█" * cell if cell == 1 else "█" * (cell - 1) + "▉",
+                                style=ramp[level])
+                else:
+                    line.append("·".ljust(cell), style=TRACK)
+            lines.append(line)
+        key = Text.assemble(" " * 10, ("less ", MUTED), *(("██", c) for c in ramp), (" more", MUTED))
+        sections.append(Group(heading("When you work · output tokens by hour of day", width),
+                              *lines, key))
+    return sections
+
+
+def view_projects(d, width):
+    now = d.now
+    start = window_start(d.windows, WEEK, now)
+    records = [r for r in d.records if r.when >= start]
+    if not records:
+        return [Text("No Claude Code activity found on this machine this week.", style=MUTED)]
+    colors = model_colors(d.records)
+    projects = {}
+    for r in records:
+        p = projects.setdefault(r.project, {"output": 0, "msgs": 0, "sessions": set(),
+                                            "last": r.when, "models": {}})
+        p["output"] += r.output
+        p["msgs"] += 1
+        p["sessions"].add(r.session)
+        p["last"] = max(p["last"], r.when)
+        p["models"][r.model] = p["models"].get(r.model, 0) + r.output
+    ranked = sorted(projects.items(), key=lambda kv: -kv[1]["output"])
+    total = sum(p["output"] for p in projects.values())
+    peak = ranked[0][1]["output"] or 1
+    sessions = len({r.session for r in records})
+    wide = width >= 84
+    bar_room = max(8, width - (64 if wide else 44))
+
+    table = Table.grid(padding=(0, 2), expand=True)
+    table.add_column(no_wrap=True, overflow="ellipsis", ratio=1)
+    table.add_column(width=bar_room, no_wrap=True)
+    names = ["Output", "Share", "Msgs", "Sessions", "Last active"] if wide else ["Output", "Share", "Last active"]
+    for _ in names:
+        table.add_column(justify="right", no_wrap=True)
+    table.add_row(Text("Project", style=MUTED), Text("output by model", style=MUTED),
+                  *(Text(n, style=MUTED) for n in names))
+    shown = ranked[:10]
+    for name, p in shown:
+        parts = [(p["models"][m], colors[m]) for m in colors if p["models"].get(m)]
+        length = max(1, round(p["output"] / peak * bar_room)) if p["output"] else 0
+        values = {"Output": compact_number(p["output"]),
+                  "Share": f"{p['output'] / total:.0%}" if total else "—",
+                  "Msgs": str(p["msgs"]), "Sessions": str(len(p["sessions"])),
+                  "Last active": ago(now - p["last"])}
+        table.add_row(Text(name, style=INK), stacked(parts, length),
+                      *(Text(values[n], style=INK) for n in names))
+    if len(ranked) > len(shown):
+        rest = sum(p["output"] for _, p in ranked[len(shown):])
+        table.add_row(Text(f"+ {len(ranked) - len(shown)} more", style=MUTED), Text(""),
+                      Text(compact_number(rest), style=MUTED))
+    used = [m for m in colors if any(p["models"].get(m) for _, p in shown)]
+    right = Text(f"{len(projects)} projects · {sessions} sessions", style=MUTED)
+    sections = [Group(heading("Projects this week", width, right), table,
+                      legend([(short_model(m), colors[m]) for m in used], width))]
+
+    by_session = {}
+    for r in records:
+        s = by_session.setdefault(r.session, {"project": r.project, "first": r.when,
+                                              "last": r.when, "output": 0, "msgs": 0})
+        s["first"], s["last"] = min(s["first"], r.when), max(s["last"], r.when)
+        s["output"] += r.output
+        s["msgs"] += 1
+    top = sorted(by_session.values(), key=lambda s: -s["output"])[:5]
+    table = Table.grid(padding=(0, 2), expand=True)
+    table.add_column(no_wrap=True, overflow="ellipsis", ratio=1)
+    for _ in range(4):
+        table.add_column(justify="right", no_wrap=True)
+    table.add_row(*(Text(n, style=MUTED) for n in ("Project", "Started", "Active span", "Output", "Msgs")))
+    for s in top:
+        table.add_row(Text(s["project"], style=INK),
+                      Text(s["first"].astimezone().strftime("%a %H:%M"), style=INK),
+                      Text(duration(s["last"] - s["first"], seconds=False), style=INK),
+                      Text(compact_number(s["output"]), style=INK), Text(str(s["msgs"]), style=INK))
+    sections.append(Group(heading("Heaviest sessions this week", width), table))
+    return sections
+
+
+BUILDERS = {"overview": view_overview, "limits": view_limits, "models": view_models,
+            "activity": view_activity, "projects": view_projects}
 
 
 class Dashboard:
-    def __init__(self, interval, demo=False, compact=False):
+    def __init__(self, interval, demo=False, compact=False, view="overview"):
         self.interval = interval
         self.demo = demo
         self.compact = compact
+        self.view = view
         self.logs = LocalLogs()
+        self.history = None
         self.data = {}
         self.records = []
         self.plan = ""
         self.error = None
         self.updated = None
         self.next_poll = 0
+        self.last_attempt = 0
+        self.backoff_until = 0
         self.worker = None
+        # Filled in by render() for the view builders.
+        self.now = datetime.now(timezone.utc)
+        self.windows = []
 
     def poll(self):
         wait = self.interval
-        self.next_poll = time.monotonic() + wait
+        self.last_attempt = time.monotonic()
+        self.next_poll = self.last_attempt + wait
         if self.demo:
-            self.data, self.records = demo_usage(datetime.now(timezone.utc))
+            self.data, self.records, self.history = demo_usage(datetime.now(timezone.utc))
             self.plan, self.updated = "Demo data", datetime.now()
             return
+        if self.history is None:
+            self.history = History(CACHE_DIR / "history.jsonl")
         try:
             cred = read_credentials()
             plan = (cred.get("subscriptionType") or "").title()
             tier = (cred.get("rateLimitTier") or "").rsplit("_", 1)[-1]
             if plan:
                 self.plan = f"{plan} {tier} plan" if tier.endswith("x") else f"{plan} plan"
-            self.data = fetch_usage()
+            data = fetch_usage()
+            if not isinstance(data, dict):
+                raise UsageError("Unrecognised usage response.")
+            self.data = data
             self.updated = datetime.now()
             self.error = None
+            try:
+                self.history.add(limit_windows(data), datetime.now(timezone.utc))
+            except (AttributeError, TypeError, ValueError, KeyError):
+                pass
         except UsageError as error:
             self.error = str(error)
             wait = max(wait, error.retry_after)
+            if error.retry_after:
+                self.backoff_until = time.monotonic() + error.retry_after
         self.records = self.logs.records()
         self.next_poll = time.monotonic() + wait
 
@@ -493,68 +1095,86 @@ class Dashboard:
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
 
+    @property
+    def backing_off(self):
+        return time.monotonic() < self.backoff_until
+
     def poll_in_background(self):
         """Keeps the countdowns moving while the network is slow."""
         if not self.busy:
             self.worker = threading.Thread(target=self.poll, daemon=True)
             self.worker.start()
 
-    def render(self, console, live=False):
-        now = datetime.now(timezone.utc)
-        width = max(50, min(console.width, 90))
+    def reset_due(self):
+        """A window just ran out: fetch fresh numbers soon instead of waiting a full interval."""
+        if self.demo or self.backing_off or time.monotonic() - self.last_attempt < 20:
+            return False
+        return any(w["state"] == "reset" for w in self.windows)
+
+    def step_view(self, step):
+        self.view = VIEWS[(VIEWS.index(self.view) + step) % len(VIEWS)]
+
+    def render(self, console, live=False, tabs=None):
+        self.now = now = datetime.now(timezone.utc)
+        full = max(50, min(console.width, 100))
+        width = full - 2
         try:
-            windows = limit_windows(self.data)
+            self.windows = [analyse(w, now, self.history) for w in limit_windows(self.data)]
         except (AttributeError, TypeError, ValueError, KeyError):
-            windows = []
+            self.windows = []
 
-        header = Text.assemble((" ✻ Claude usage", f"bold {ACCENT}"))
-        if self.plan:
-            header.append(f"   {self.plan}", style=MUTED)
-
-        top = [header]
-        if self.error:
-            stale = " Showing the last good numbers." if self.updated else ""
-            top.append(Text(f" ⚠ {self.error}{stale}", style=f"bold {heat(0.6)}"))
-        top += [window_panel(w, now, width) for w in windows]
-        if self.data and not windows:
-            top.append(Text(" ⚠ Unrecognised usage response. Try --json.", style=heat(0.6)))
-
-        status = f" updated {self.updated:%H:%M:%S}" if self.updated else " no plan data yet"
+        status_text = f"updated {self.updated:%H:%M:%S}" if self.updated else "no plan data yet"
         if live:
             left = max(0, int(self.next_poll - time.monotonic()))
-            status += " · refreshing…" if self.busy else f" · next in {left}s"
-        footer = Text(status + "   ┃ = time elapsed", style=MUTED)
+            status_text += " · refreshing…" if self.busy else f" · next in {left}s"
+        title = Text.assemble(("✻ Claude usage", f"bold {ACCENT}"))
+        if self.plan:
+            title.append(f"  {self.plan}", style=MUTED)
+        top = [split_row(title, Text(status_text, style=MUTED))]
+        if live if tabs is None else tabs:
+            bar = Text()
+            for index, name in enumerate(VIEWS, 1):
+                label = f" {index} {name.title()} "
+                bar.append(label, style=f"bold #1a1a1a on {ACCENT}" if name == self.view else MUTED)
+                bar.append(" ")
+            top.append(bar)
+        top.append(Text("─" * width, style=TRACK))
+        if self.error:
+            stale = " Showing the last good numbers." if self.updated else ""
+            top.append(Text(f"▲ {self.error}{stale}", style=f"bold {WARNING}"))
+        if self.data and not self.windows:
+            top.append(Text("▲ Unrecognised usage response. Try --json.", style=WARNING))
+
+        try:
+            sections = [s for s in BUILDERS[self.view](self, width) if s is not None]
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError, ZeroDivisionError):
+            sections = [Text("This view could not be drawn from the current data.", style=WARNING)]
+
+        footer = []
         if live:
-            footer.append("\n q quit · r refresh · c compact/full", style=MUTED)
-
-        sections = [lambda: breakdown_panel(self.data, width),
-                    lambda: tokens_panel(self.records, windows, now, width) if width >= 74 else None,
-                    lambda: daily_panel(self.records, now, width),
-                    lambda: activity_panel(self.records, now, width),
-                    lambda: credits_line(self.data)]
-        extras = []
-        for build in [] if self.compact else sections:
-            try:
-                extra = build()
-            except (AttributeError, TypeError, ValueError, KeyError):
-                continue  # an optional section changed shape; leave it out
-            if extra is not None:
-                extras.append(extra)
-
-        if live:  # drop optional sections that would not fit on screen
+            footer.append(Text("1-5 view · ←/→ or tab cycle · r refresh · q quit      "
+                               "┃ = time elapsed", style=MUTED))
             options = console.options.update(width=width, height=None)
             height = lambda item: len(console.render_lines(item, options))
-            room = console.height - sum(map(height, top)) - height(footer) - 1
+            room = console.height - sum(map(height, top)) - 3
             fitting = []
-            for item in extras:
-                if height(item) <= room:
+            for index, item in enumerate(sections):
+                need = height(item) + (1 if fitting else 0)
+                if need <= room or index == 0:
                     fitting.append(item)
-                    room -= height(item)
-            if len(fitting) < len(extras):
-                footer.append("\n enlarge the window to see more detail", style=MUTED)
-            extras = fitting
+                    room -= need
+            if len(fitting) < len(sections):
+                footer.append(Text("enlarge the window to see more of this view", style=MUTED))
+            sections = fitting
 
-        return Group(*top, *extras, footer)
+        body = []
+        for item in sections:
+            if body:
+                body.append(Text(""))
+            body.append(item)
+        if footer:
+            body.append(Text(""))
+        return Padding(Group(*top, *body, *footer), (0, 1), expand=False)
 
 
 def run_live(console, dashboard):
@@ -567,19 +1187,23 @@ def run_live(console, dashboard):
                   screen=True, auto_refresh=False) as screen:
             while True:
                 if keys and select.select([sys.stdin], [], [], 1)[0]:
-                    key = os.read(sys.stdin.fileno(), 1).lower()
-                    if key in (b"q", b""):
+                    key = os.read(sys.stdin.fileno(), 16)
+                    if key in (b"q", b"Q", b""):
                         return
-                    if key == b"r":
+                    if key in (b"r", b"R"):
                         # Manual refreshes must not get round a rate-limit back-off.
                         recent = dashboard.updated and (datetime.now() - dashboard.updated).seconds < 10
-                        if not recent and "Rate limited" not in (dashboard.error or ""):
+                        if not recent and not dashboard.backing_off:
                             dashboard.poll_in_background()
-                    if key == b"c":
-                        dashboard.compact = not dashboard.compact
+                    elif key in (b"1", b"2", b"3", b"4", b"5"):
+                        dashboard.view = VIEWS[int(key) - 1]
+                    elif key in (b"\t", b"\x1b[C", b"\x1bOC", b"l", b" "):
+                        dashboard.step_view(1)
+                    elif key in (b"\x1b[Z", b"\x1b[D", b"\x1bOD", b"h"):
+                        dashboard.step_view(-1)
                 elif not keys:
                     time.sleep(1)
-                if time.monotonic() >= dashboard.next_poll:
+                if time.monotonic() >= dashboard.next_poll or dashboard.reset_due():
                     dashboard.poll_in_background()
                 screen.update(dashboard.render(console, live=True), refresh=True)
     finally:
@@ -587,12 +1211,27 @@ def run_live(console, dashboard):
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
 
 
+def view_name(value):
+    value = value.lower()
+    if value in ("1", "2", "3", "4", "5"):
+        return VIEWS[int(value) - 1]
+    matches = [v for v in VIEWS if v.startswith(value)]
+    if len(matches) != 1:
+        raise argparse.ArgumentTypeError(f"choose one of: {', '.join(VIEWS)} (or 1-5)")
+    return matches[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Live dashboard for your Claude plan usage.")
     parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
+    parser.add_argument("-v", "--view", type=view_name, default="overview", metavar="VIEW",
+                        help=f"view to open: {', '.join(VIEWS)} or 1-5 (default overview)")
+    parser.add_argument("-a", "--all", action="store_true",
+                        help="with --once, print all five views")
     parser.add_argument("-i", "--interval", type=int, default=60,
                         help="seconds between API polls (default 60, minimum 30)")
-    parser.add_argument("-c", "--compact", action="store_true", help="show only the limit bars")
+    parser.add_argument("-c", "--compact", action="store_true",
+                        help="overview with only the limit bars")
     parser.add_argument("--demo", action="store_true", help="show made-up data, no login needed")
     parser.add_argument("--json", action="store_true", help="print the raw API response")
     args = parser.parse_args()
@@ -606,12 +1245,17 @@ def main():
         return
 
     console = Console()
-    dashboard = Dashboard(max(30, args.interval), demo=args.demo, compact=args.compact)
+    dashboard = Dashboard(max(30, args.interval), demo=args.demo, compact=args.compact,
+                          view=args.view)
     try:
         with console.status("Reading your usage…"):
             dashboard.poll()
-        if args.once or not console.is_terminal:
-            console.print(dashboard.render(console))
+        if args.once or args.all or not console.is_terminal:
+            for index, view in enumerate(VIEWS if args.all else [dashboard.view]):
+                dashboard.view = view
+                if index:
+                    console.print()
+                console.print(dashboard.render(console, tabs=args.all))
             raise SystemExit(1 if dashboard.error else 0)
         run_live(console, dashboard)
     except KeyboardInterrupt:
