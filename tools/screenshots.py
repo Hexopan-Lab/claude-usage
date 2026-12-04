@@ -16,9 +16,16 @@ from rich.console import Console
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("claude_usage", str(ROOT / "claude-usage"))
-app = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-loader.exec_module(app)
+
+
+def load(script):
+    loader = importlib.machinery.SourceFileLoader(script.replace("-", "_"), str(ROOT / script))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+app, bots = load("claude-usage"), load("claude-bots")
 
 BROWSERS = ("google-chrome", "chromium", "chromium-browser",
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -33,11 +40,11 @@ def find_browser():
     raise SystemExit("Google Chrome or Chromium is needed to render the screenshots.")
 
 
-def shot(name, dashboard):
+def shot(name, draw, title="claude-usage"):
     console = Console(record=True, width=96, force_terminal=True,
                       color_system="truecolor", file=io.StringIO())
-    console.print(dashboard.render(console, tabs=True))
-    svg = console.export_svg(title="claude-usage")
+    console.print(draw(console))
+    svg = console.export_svg(title=title)
     width, height = (int(float(v) + 1) for v in
                      re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', svg).groups())
     with tempfile.TemporaryDirectory() as tmp:
@@ -55,4 +62,10 @@ dashboard = app.Dashboard(60, demo=True)
 dashboard.poll()
 for view in app.VIEWS:
     dashboard.view = view
-    shot(f"{view}.png", dashboard)
+    shot(f"{view}.png", lambda console: dashboard.render(console, tabs=True))
+
+# claude-bots: one frame of the animation, in a tall window and in a short one.
+for name, height in (("bots.png", None), ("bots-compact.png", 18)):
+    shot(name, lambda console: bots.Group(
+        bots.render(bots.demo(), 0.35, console.width, height), bots.Text(" ")),
+         title="claude-bots")

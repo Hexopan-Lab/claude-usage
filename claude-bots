@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Live terminal map of what Claude Code is running on this machine.
+
+Every running session is a bot; its subagents (and theirs) and the commands it
+has spawned hang off it. Everything comes from local files and the process
+table. Nothing is written or sent anywhere.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import select
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from datetime import datetime
+from pathlib import Path
+
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.text import Text
+except ImportError:
+    raise SystemExit("claude-bots needs `rich`: pip install rich "
+                     "(Debian/Ubuntu: sudo apt install python3-rich)")
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = tty = None
+
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+ACCENT, INK, MUTED, TRACK = "#d97757", "#e6e8ec", "#8a8f98", "#5a5e68"
+GOOD, WARNING, SLEEP = "#0aac23", "#fbb315", "#7d8bb5"
+MODEL_COLORS = {"fable": "#338ced", "opus": "#00a888", "sonnet": "#d28e05", "haiku": "#e24d8b"}
+TAIL = 512 * 1024
+STALE = 30 * 60   # an unfinished subagent silent this long is shown as stalled
+
+
+# ── reading ─────────────────────────────────────────────────────────────────
+
+def clean(value, limit=200):
+    """One printable line: transcript text must not smuggle terminal escapes."""
+    text = " ".join(str(value or "").split())
+    return "".join(c for c in text if c.isprintable())[:limit]
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def read_entries(path, size):
+    with open(path, "rb") as handle:
+        start = max(0, path.stat().st_size - size)
+        handle.seek(start)
+        lines = handle.read().split(b"\n")
+    entries = []
+    for line in lines[1 if start else 0:]:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+_cache = {}
+
+
+def summarise(path):
+    """Title, model, latest tool call and finished state from a transcript's tail."""
+    try:
+        stat = path.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        if path in _cache and _cache[path][0] == key:
+            return _cache[path][1]
+        size = TAIL
+        while True:  # a single huge line can push every message out of the tail
+            entries = read_entries(path, size)
+            if size >= stat.st_size or any(e.get("type") == "assistant" for e in entries):
+                break
+            size *= 4
+    except OSError:
+        return {"mtime": 0, "done": False}
+
+    info = {"mtime": stat.st_mtime, "done": False}
+    for entry in entries:
+        kind = entry.get("type")
+        if kind == "ai-title":
+            info["title"] = clean(entry.get("aiTitle"))
+        elif kind == "last-prompt":
+            info["prompt"] = clean(entry.get("lastPrompt"))
+        if kind not in ("user", "assistant"):
+            continue
+        message = entry.get("message") or {}
+        content = message.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if kind == "user":
+            interrupted = "[Request interrupted" in json.dumps(content)[:300]
+            info["done"] = interrupted
+            continue
+        if str(message.get("model", "")).startswith("claude"):
+            info["model"] = message["model"]
+        info["done"] = message.get("stop_reason") in ("end_turn", "stop_sequence", "refusal")
+        for block in blocks:
+            if block.get("type") == "tool_use" and block.get("name") not in ("Poll", "advisor"):
+                args = block.get("input") or {}
+                what = next((args[k] for k in ("description", "command", "file_path",
+                                               "pattern", "query", "url") if args.get(k)), "")
+                info["action"] = clean(f"{block.get('name')}: {what}" if what else block.get("name"))
+    _cache[path] = (key, info)
+    return info
+
+
+def first_time(path):
+    try:
+        with open(path, "rb") as handle:
+            stamp = json.loads(handle.readline())["timestamp"]
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def process_table():
+    try:
+        out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,etime=,args="],
+                             capture_output=True, text=True, errors="replace",
+                             timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            table[int(parts[0])] = (int(parts[1]), elapsed_seconds(parts[2]), parts[3])
+    return table
+
+
+def elapsed_seconds(value):
+    """ps etime, [[dd-]hh:]mm:ss, in seconds."""
+    days, _, rest = value.rpartition("-")
+    seconds = 0
+    for part in rest.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds + int(days or 0) * 86400
+
+
+def same_process(pid, started):
+    """False when the pid was reused since the session file was written (Linux only)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return not started or stat.rsplit(")", 1)[1].split()[19] == str(started)
+
+
+def command_label(args):
+    wrapped = re.search(r"&& eval (.+?)(?: < /dev/null)? && pwd -P", args)
+    if wrapped:
+        args = wrapped.group(1).strip("'\"")
+    words = args.split(" ")
+    words[0] = os.path.basename(words[0]) or words[0]
+    return clean(" ".join(words))
+
+
+def commands(pid, table, children, skip):
+    """What each direct child of a session is running: the leaf of a shell wrapper."""
+    found = []
+    for child in children.get(pid, []):
+        if child in skip or child == os.getpid():
+            continue
+        leaves, queue = [], [child]
+        wrapper = "shell-snapshots" in table[child][2]
+        while queue:
+            node = queue.pop()
+            if node == os.getpid():  # the map does not list itself
+                continue
+            below = [c for c in children.get(node, []) if c not in skip]
+            if wrapper and below:
+                queue.extend(below)
+            else:
+                leaves.append(node)
+        for leaf in sorted(leaves):
+            found.append((command_label(table[leaf][2]), table[leaf][1]))
+    return found
+
+
+def own_branch(table, session_pids):
+    """Our own pipeline, when claude-bots itself is run from inside a session."""
+    pid, seen = os.getpid(), set()
+    while pid in table and pid not in seen:
+        seen.add(pid)
+        if table[pid][0] in session_pids:
+            return {pid}
+        pid = table[pid][0]
+    return set()
+
+
+def subagents(transcript, session_start, now):
+    """The session's subagents as a forest, nested by who spawned whom."""
+    folder = transcript.with_suffix("") / "subagents"
+    agents = []
+    for path in folder.rglob("agent-*.jsonl"):
+        meta = read_json(path.with_name(path.stem + ".meta.json"))
+        info = summarise(path)
+        silent = now - info["mtime"]
+        meta_path = path.with_name(path.stem + ".meta.json")
+        finished = meta.get("finished") and info["mtime"] <= mtime(meta_path) + 5  # not resumed
+        if info["done"] or finished:
+            state = "done"
+        elif info["mtime"] < session_start:
+            state = "done"   # left over from before this process: it cannot be running
+        else:
+            state = "stalled" if silent > STALE else "working"
+        started = first_time(path) or info["mtime"]
+        agents.append({
+            "path": path, "state": state, "silent": silent, "started": started,
+            "age": (info["mtime"] if state == "done" else now) - started,
+            "type": clean(meta.get("agentType") or "agent", 40),
+            "name": clean(meta.get("description")),
+            "model": info.get("model") or meta.get("model") or "",
+            "action": info.get("action", ""),
+            "id": path.stem[len("agent-"):], "parent": meta.get("parentAgentId"),
+            "children": [],
+        })
+    agents.sort(key=lambda a: a["started"])
+    by_id = {a["id"]: a for a in agents}
+    roots = []
+    for agent in agents:
+        parent = by_id.get(agent["parent"])
+        (parent["children"] if parent else roots).append(agent)
+    return roots
+
+
+def collect(now=None):
+    now = now or time.time()
+    table = process_table()
+    children = {}
+    for pid, (parent, _, _) in table.items():
+        children.setdefault(parent, []).append(pid)
+    records = []
+    for path in (CLAUDE_DIR / "sessions").glob("*.json"):
+        record = read_json(path)
+        pid = record.get("pid")
+        if pid in table and same_process(pid, record.get("procStart")):
+            records.append(record)
+    session_pids = {r["pid"] for r in records}
+    skip = session_pids | own_branch(table, session_pids)
+    sessions = []
+    for record in sorted(records, key=lambda r: (r.get("status") == "idle", -r.get("startedAt", 0))):
+        sid = str(record.get("sessionId", ""))
+        transcript = next((CLAUDE_DIR / "projects").glob(f"*/{sid}.jsonl"), None) if sid else None
+        info = summarise(transcript) if transcript else {}
+        started = record.get("startedAt", 0) / 1000
+        changed = record.get("statusUpdatedAt") or record.get("updatedAt") or 0
+        sessions.append({
+            "name": clean(record.get("name") or sid[:8], 60),
+            "status": clean(record.get("status") or "unknown", 20),
+            "since": now - changed / 1000 if changed else None,
+            "up": now - started if started else None,
+            "cwd": clean(record.get("cwd")),
+            "title": info.get("title") or info.get("prompt", ""),
+            "model": info.get("model", ""),
+            "action": (clean("waiting for " + str(record["waitingFor"]))
+                       if record.get("waitingFor") else info.get("action", "")),
+            "agents": subagents(transcript, started, now) if transcript else [],
+            "commands": commands(record["pid"], table, children, skip),
+        })
+    return sessions
+
+
+def demo():
+    def agent(kind, name, model, state, age, action="", kids=()):
+        return {"type": kind, "name": name, "model": model, "state": state, "age": age,
+                "silent": 5, "action": action, "children": list(kids)}
+
+    def session(name, status, since, cwd, title, model, action="", agents=(), cmds=()):
+        return {"name": name, "status": status, "since": since, "up": 5400, "cwd": cwd,
+                "title": title, "model": model, "action": action, "agents": list(agents),
+                "commands": list(cmds)}
+
+    return [
+        session("web-shop-4a", "busy", 94, "~/code/web-shop", "Rebuild the checkout flow",
+                "claude-opus-5-5", "Agent: Review payment code", [
+                    agent("general-purpose", "Review payment code", "claude-sonnet-5-5",
+                          "working", 71, "Read: src/pay.ts", [
+                              agent("Explore", "Find callers of charge()", "claude-haiku-5-5",
+                                    "working", 18, "Grep: charge(")]),
+                    agent("Explore", "Map the cart module", "claude-haiku-5-5", "done", 42),
+                ], [("npm test -- --watch", 63)]),
+        session("api-server-c1", "waiting", 210, "~/code/api-server", "Add rate limiting",
+                "claude-sonnet-5-5", "waiting for permission prompt"),
+        session("notes-9e", "idle", 3900, "~/notes", "Tidy meeting notes", "claude-haiku-5-5"),
+        session("blog-2f", "idle", 86500, "~/code/blog", "Fix the RSS feed", "claude-sonnet-5-5"),
+    ]
+
+
+# ── sprites ─────────────────────────────────────────────────────────────────
+
+DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))  # braille bit by (row, col)
+BIG = {"cols": 10, "rows": 4, "cx": 7.5, "rx": 6.0, "ry": 5.2, "jump": 3.0,
+       "eyes": (-3, 2), "eye_w": 2, "eye_h": 3, "antenna": 2}
+SMALL = {"cols": 6, "rows": 2, "cx": 3.5, "rx": 3.9, "ry": 2.9, "jump": 1.6,
+         "eyes": (-2, 1), "eye_w": 1, "eye_h": 2, "antenna": 0}
+
+
+def braille(pixels, cols, rows):
+    cells = [[0] * cols for _ in range(rows)]
+    for x, y in pixels:
+        if 0 <= x < cols * 2 and 0 <= y < rows * 4:
+            cells[y // 4][x // 2] |= DOTS[y % 4][x % 2]
+    return ["".join(chr(0x2800 + bits) if bits else " " for bits in row) for row in cells]
+
+
+def phase(name):
+    """A stable offset per bot, so they do not all move in step."""
+    return zlib.crc32(name.encode()) / 2 ** 32
+
+
+def motion(state, t, offset):
+    """Height above the ground (0-1) and body stretch for one instant."""
+    if state in ("busy", "working", "shell"):
+        lift = abs(math.sin(math.pi * (t / 0.7 + offset)))
+        squash = max(0.0, 1 - lift / 0.35)          # flatten as it lands
+        return lift, 1 + 0.18 * squash, 1 - 0.18 * squash
+    if state == "waiting":                           # two small hops, then a pause
+        beat = (t / 1.8 + offset) % 1
+        return (0.6 * abs(math.sin(beat * 4 * math.pi)) if beat < 0.5 else 0), 1, 1
+    breath = math.sin(2 * math.pi * (t / 3.6 + offset))
+    return 0, 1 + 0.04 * breath, 1 - 0.09 * breath
+
+
+def sprite(state, t, name, size):
+    """Rows of one bot, plus its shadow. Width and height never change."""
+    cols, rows, cx = size["cols"], size["rows"], size["cx"]
+    offset = phase(name)
+    awake = state in ("busy", "working", "shell", "waiting")
+    lift, wide, tall = motion(state, t, offset)
+    rx, ry = size["rx"] * wide, size["ry"] * tall
+    cy = rows * 4 - 0.5 - ry - lift * size["jump"]   # the body rests on the bottom edge
+    pixels = {(x, y) for x in range(cols * 2) for y in range(rows * 4)
+              if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.05}
+
+    blink = awake and (t + offset * 4) % 3.4 < 0.15
+    look = (0, 0, 1, 0, -1)[int(t / 1.3 + offset * 5) % 5] if state in ("busy", "working") else 0
+    eye_y = round(cy) - 1
+    for side in size["eyes"]:
+        left = int(cx + 0.5) + side + look
+        if not awake or blink:                       # closed: a flat line
+            wider = left - (side < 0)                # grows outwards, so eyes stay apart
+            holes = [(wider + dx, eye_y + 1) for dx in range(size["eye_w"] + 1)]
+        else:
+            holes = [(left + dx, eye_y + dy)
+                     for dx in range(size["eye_w"]) for dy in range(size["eye_h"])]
+        pixels.difference_update(holes)
+    if size["antenna"]:
+        top = int(cy - ry)
+        sway = round(math.sin(t * 5 + offset * 6)) if awake else 1
+        pixels.update({(int(cx), top), (int(cx + 0.5) + sway, top - 1),
+                       (int(cx + 0.5) + sway, top - 2)})
+
+    art = [list(row) for row in braille(pixels, cols, rows)]
+    if state in ("busy", "working", "shell"):        # a spark circling the head
+        turn = t * 4 + offset * 6
+        col = round((cols - 1) / 2 + (cols / 2 - 0.5) * math.cos(turn))
+        row = 0 if math.sin(turn) < 0 else rows - 1
+        if art[row][col] == " ":
+            art[row][col] = "•"
+    elif state == "waiting":
+        art[0][cols - 1] = "?" if int(t * 2) % 2 else "!"
+    else:                                            # asleep: z's drift up and away
+        for index, letter in enumerate("zZ" if rows < 3 else "zzZ"):
+            rise = (t / 2.4 + offset + index / (2 if rows < 3 else 3)) % 1
+            row = rows - 1 - int(rise * rows)
+            col = cols - 2 + (rise > 0.5)
+            if art[row][col] in (" ", "z", "Z"):
+                art[row][col] = letter
+    radius = max(1, round(rx / 2 * (1 - 0.6 * lift)))
+    middle = int(cx / 2 + 0.5)
+    shadow = "".join("▔" if abs(c - middle) < radius else " " for c in range(cols))
+    return ["".join(row) for row in art], shadow
+
+
+def tiny(state, t, name):
+    """A one-cell bot for the compact line."""
+    offset = phase(name)
+    if state in ("busy", "working", "shell"):
+        return "⣤⠶⠛⠶"[int(t * 8 + offset * 4) % 4] + " "
+    if state == "waiting":
+        return "⣤" + ("?" if int(t * 2) % 2 else "!")
+    if state == "done":
+        return "⣤✓"
+    return "⣤" + "z Z "[int(t * 1.5 + offset * 4) % 4]
+
+
+# ── drawing ─────────────────────────────────────────────────────────────────
+
+def duration(seconds):
+    if seconds is None:
+        return "?"
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    if seconds < 86400:
+        return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+    return f"{seconds // 86400}d {seconds % 86400 // 3600}h"
+
+
+def model_name(model):
+    return re.sub(r"-\d{8}$|\[.*\]$", "", model.replace("claude-", ""))
+
+
+def model_color(model):
+    return next((c for family, c in MODEL_COLORS.items() if family in model), MUTED)
+
+
+def mood(status):
+    """Colour, icon and word for a state."""
+    if status in ("busy", "working", "shell"):
+        return ACCENT, "●", "running shell" if status == "shell" else "working"
+    if status == "waiting":
+        return WARNING, "▲", "needs you"
+    if status == "done":
+        return GOOD, "✔", "done"
+    if status == "stalled":
+        return WARNING, "▲", "stalled"
+    return SLEEP, "○", "sleeping" if status == "idle" else status
+
+
+def line(*parts):
+    text = Text(no_wrap=True, overflow="ellipsis")
+    for value, style in parts:
+        text.append(value, style=style)
+    return text
+
+
+def state_text(status, seconds, t):
+    color, icon, word = mood(status)
+    dots = ("." * (int(t * 3) % 4)).ljust(3) if status in ("busy", "working") else ""
+    return (f"{icon} {word}" + (f" {duration(seconds)}" if seconds is not None else "")
+            + dots), color
+
+
+def short_path(path):
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
+def session_bot(s, t, small):
+    state, color = state_text(s["status"], s["since"], t)
+    head = [(s["name"], f"bold {INK}"), ("  ", ""), (state, color)]
+    if s["model"]:
+        head += [("  ", ""), (model_name(s["model"]), model_color(s["model"]))]
+    if small:
+        return [line((tiny(s["status"], t, s["name"]) + " ", color), *head,
+                     ("  " + s["title"], MUTED))]
+    art, shadow = sprite(s["status"], t, s["name"], BIG)
+    action = "⤷ " + s["action"] if s["status"] != "idle" and s["action"] else ""
+    text = [head, [(s["title"] or "(no title yet)", INK)],
+            [(f"{short_path(s['cwd'])} · up {duration(s['up'])}", MUTED)], [(action, MUTED)]]
+    rows = [line((" " + art[i] + "  ", color), *text[i]) for i in range(BIG["rows"])]
+    return rows + [line((" " + shadow, TRACK))]
+
+
+CARD = 40
+
+
+def dorm(sleepers, t, width):
+    """Idle sessions with nothing under them, asleep side by side."""
+    across = max(1, width // CARD)
+    rows = []
+    for start in range(0, len(sleepers), across):
+        cards = []
+        for s in sleepers[start:start + across]:
+            art, shadow = sprite("idle", t, s["name"], BIG)
+            state, color = state_text("idle", s["since"], t)
+            text = [(s["name"], f"bold {INK}"), (state, color),
+                    (model_name(s["model"]), model_color(s["model"])), (s["title"], MUTED)]
+            card = [line((" " + art[i] + "  ", color), text[i]) for i in range(BIG["rows"])]
+            cards.append(card + [line((" " + shadow, TRACK))])
+        for parts in zip(*cards):
+            row = Text(no_wrap=True, overflow="ellipsis")
+            for part in parts:
+                part.truncate(min(CARD, width) - 1, overflow="ellipsis", pad=True)
+                row.append_text(part)
+                row.append(" ")
+            rows.append(row)
+    return rows
+
+
+def link(prefix, last, t, busy):
+    """The branch to a child; a dot travels along it while the child works."""
+    branch = ("└" if last else "├") + "── "
+    text = line((prefix + branch, TRACK))
+    if busy:
+        at = len(prefix) + 1 + int(t * 6) % 2      # the junction itself stays put
+        text = line((text.plain[:at], TRACK), ("●", ACCENT), (text.plain[at + 1:], TRACK))
+    return text
+
+
+def agent_rows(node, prefix, last, t, small):
+    stem = prefix + ("    " if last else "│   ")
+    if "command" in node:
+        if len(prefix) > 36:
+            return []
+        gear = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10) % 10]
+        return [link(prefix, last, t, False) + line((gear + " ", ACCENT), (node["command"], INK),
+                                                    ("  " + duration(node["age"]), MUTED))]
+    state, color = state_text(node["state"], node["age"], t)
+    busy = node["state"] == "working"
+    name = node.get("id") or node["name"] or node["type"]
+    head = [(node["type"], f"bold {INK}"), ("  ", ""), (state, color),
+            ("  ", ""), (model_name(node["model"]), model_color(node["model"]))]
+    kids = node["children"]
+    if small:
+        rows = [link(prefix, last, t, busy) + line((tiny(node["state"], t, name) + " ", color),
+                                                   *head, ("  " + node["name"], MUTED))]
+    else:
+        art, shadow = sprite(node["state"], t, name, SMALL)
+        action = ""
+        if node["state"] != "done" and node["action"]:
+            quiet = f" (quiet {duration(node['silent'])})" if node["silent"] > 60 else ""
+            action = "⤷ " + node["action"] + quiet
+        rail = "│" if kids else " "
+        rows = [
+            link(prefix, last, t, busy) + line((art[0] + " ", color), *head),
+            line((stem, TRACK), (art[1] + " ", color), (node["name"], INK)),
+            line((stem + rail + shadow[1:] + " ", TRACK), (action, MUTED)),
+        ]
+    for index, kid in enumerate(kids):
+        rows += agent_rows(kid, stem, index == len(kids) - 1, t, small)
+    return rows
+
+
+def flatten(agents):
+    for agent in agents:
+        yield agent
+        yield from flatten(agent["children"])
+
+
+def visible(agents, keep_done):
+    """Drop old finished subagents, unless something below them is still shown."""
+    shown = []
+    for agent in agents:
+        kids = visible(agent["children"], keep_done)
+        if kids or agent["state"] != "done" or keep_done is None or agent["silent"] < keep_done:
+            shown.append({**agent, "children": kids})
+    return shown
+
+
+def session_rows(s, t, level, keep_done):
+    small = level >= 3 or (level >= 1 and s["status"] == "idle")
+    rows = session_bot(s, t, small)
+    agents = visible(s["agents"], keep_done)
+    hidden = len(list(flatten(s["agents"]))) - len(list(flatten(agents)))
+    nodes = agents + [{"command": c, "age": age} for c, age in s["commands"]]
+    for index, node in enumerate(nodes):
+        rows += agent_rows(node, "    ", index == len(nodes) - 1 and not hidden, t, level >= 2)
+    if hidden:
+        rows.append(line(("    └── ", TRACK), (f"{hidden} finished earlier (press a)", MUTED)))
+    if not small:
+        rows.append(line(("", "")))
+    return rows
+
+
+def asleep(s, keep_done):
+    return s["status"] == "idle" and not s["commands"] and not visible(s["agents"], keep_done)
+
+
+def layout(sessions, t, width, level, keep_done):
+    """How much is drawn in full, from level 0 (every bot) down:
+    1 sleepers on one line, 2 subagents on one line too, 3 everything on one line."""
+    sleepers = [s for s in sessions if asleep(s, keep_done)] if level == 0 else []
+    body = []
+    for s in sessions:
+        if s not in sleepers:
+            body += session_rows(s, t, level, keep_done)
+    if sleepers:
+        body.append(line((" sleeping ", SLEEP), ("┄" * max(0, width - 10), TRACK)))
+        body += dorm(sleepers, t, width)
+    return body
+
+
+def render(sessions, t, width, height=None, keep_done=600, footer=""):
+    agents = [a for s in sessions for a in flatten(s["agents"])]
+    busy = sum(s["status"] != "idle" for s in sessions)
+    working = sum(a["state"] == "working" for a in agents)
+    running = sum(len(s["commands"]) for s in sessions)
+
+    def count(n, word, many=None):
+        return f"{n} {word if n == 1 else many or word + 's'}"
+
+    top = [
+        line((" ◆ CLAUDE BOTS  ", f"bold {ACCENT}"), (datetime.now().strftime("%H:%M:%S"), MUTED)),
+        line((f" {count(len(sessions), 'session')} · {busy} active · "
+              f"{count(working, 'subagent')} working · "
+              f"{count(running, 'process', 'processes')}", INK)),
+        line(("─" * width, TRACK)),
+    ]
+    if not sessions:
+        art, shadow = sprite("idle", t, "nobody", BIG)
+        body = [line((" " + row, SLEEP)) for row in art]
+        body.append(line(("  No Claude Code session is running on this machine.", MUTED)))
+    else:
+        # Shrink sleepers, then subagents, then everything, until the map fits.
+        for level in range(4):
+            body = layout(sessions, t, width, level, keep_done)
+            if height is None or len(top) + len(body) + bool(footer) <= height:
+                break
+    if height is not None:
+        room = max(1, height - len(top) - bool(footer))
+        if len(body) > room:
+            body = body[:room - 1] + [line((f"  … {len(body) - room + 1} more lines: "
+                                            "make the window taller", MUTED))]
+    return Group(*top, *body, *([line((footer, MUTED))] if footer else []))
+
+
+# ── running ─────────────────────────────────────────────────────────────────
+
+FRAME = 1 / 12
+
+
+class Scanner(threading.Thread):
+    """Reads files and processes off the animation loop, so motion never stutters."""
+
+    def __init__(self, source, interval):
+        super().__init__(daemon=True)
+        self.source, self.interval = source, interval
+        self.sessions, self.error = source(), ""
+        self.now = threading.Event()
+
+    def run(self):
+        while True:
+            self.now.wait(self.interval)
+            self.now.clear()
+            try:
+                self.sessions, self.error = self.source(), ""
+            except Exception as error:  # keep the last good map and say why
+                self.error = clean(f"scan failed: {error}")
+
+
+def run_live(console, source, interval, keep_done):
+    keys = termios is not None and sys.stdin.isatty()
+    saved = termios.tcgetattr(sys.stdin) if keys else None
+    show_all = keep_done is None
+    scanner = Scanner(source, interval)
+    scanner.start()
+    try:
+        if keys:
+            tty.setcbreak(sys.stdin.fileno())
+        with Live(console=console, screen=True, auto_refresh=False,
+                  redirect_stdout=False, redirect_stderr=False) as live:
+            while True:
+                began = time.monotonic()
+                footer = " q quit · a all finished subagents · r refresh" if keys else " ctrl-c quit"
+                if scanner.error:
+                    footer = " " + scanner.error
+                lively = any(s["status"] != "idle" or any(a["state"] == "working"
+                             for a in flatten(s["agents"])) for s in scanner.sessions)
+                frame = render(scanner.sessions, began, console.width, console.height,
+                               None if show_all else 600, footer)
+                console.file.write("\x1b[?2026h")     # draw the whole frame at once
+                live.update(frame, refresh=True)
+                console.file.write("\x1b[?2026l")
+                console.file.flush()
+                pace = FRAME if lively else 3 * FRAME     # slow breathing needs fewer frames
+                wait = max(0, pace - (time.monotonic() - began))
+                if not keys:
+                    time.sleep(wait)
+                elif select.select([sys.stdin], [], [], wait)[0]:
+                    pressed = os.read(sys.stdin.fileno(), 32).decode(errors="ignore")
+                    if "q" in pressed:
+                        return
+                    if "a" in pressed:
+                        show_all = not show_all
+                    if "r" in pressed:
+                        scanner.now.set()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if saved:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Live map of running Claude Code bots.")
+    parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
+    parser.add_argument("-a", "--all", action="store_true",
+                        help="keep every finished subagent (default: last 10 minutes)")
+    parser.add_argument("-i", "--interval", type=float, default=2,
+                        help="seconds between scans (default 2)")
+    parser.add_argument("--demo", action="store_true", help="show made-up bots")
+    args = parser.parse_args()
+    console = Console()
+    source = demo if args.demo else collect
+    keep_done = None if args.all else 600
+    if args.once or not console.is_terminal:
+        console.print(render(source(), 0.35, console.width, keep_done=keep_done))
+    else:
+        run_live(console, source, max(0.5, args.interval), keep_done)
+
+
+if __name__ == "__main__":
+    main()
