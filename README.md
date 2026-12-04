@@ -1,10 +1,20 @@
 # claude-usage
 
-Your Claude plan limits, live in the terminal, in five views: overview, limits, models, activity and projects.
+A live terminal dashboard for your Claude plan: how much of the 5-hour session and weekly limits you have used, how fast you are burning them, and where the tokens went.
 
 ![Overview with sample data](docs/overview.png)
 
-*Screenshots use made-up data from `--demo`.*
+- **Five views:** overview, limits, models, activity and projects.
+- **Pace and projection:** burn rate, when you would hit the limit, and where you land at reset.
+- **Local breakdowns:** tokens per model, per project and per hour, from this machine's Claude Code logs.
+- **Linux and macOS**, one Python file, only needs `rich`.
+
+Try it without logging in:
+
+    git clone https://github.com/Hexopan-Lab/claude-usage.git
+    cd claude-usage && ./claude-usage --demo
+
+*All screenshots use made-up data from `--demo`.*
 
 ## Views
 
@@ -12,15 +22,40 @@ Switch with `1`-`5`, or cycle with `←`/`→` or `tab`.
 
 | Key | View | What it shows |
 |---|---|---|
-| `1` | Overview | Every limit with its reset countdown and pace, today's numbers, 24-hour activity, where the week went |
-| `2` | Limits | Each limit in detail: burn rate, projection, usage trend, model allowances, extra credits |
-| `3` | Models | Tokens per model for the current session and week, with cache hit rates |
-| `4` | Activity | 24-hour chart, last 7 days by model, and an hour-of-day heatmap |
-| `5` | Projects | Which projects and sessions used the most this week |
+| `1` | [Overview](#1-overview) | Every limit with its reset countdown and pace, today's numbers, 24-hour activity, where the week went |
+| `2` | [Limits](#2-limits) | Each limit in detail: burn rate, projection, usage trend, model allowances, extra credits |
+| `3` | [Models](#3-models) | Tokens per model for the current session and week, with cache hit rates |
+| `4` | [Activity](#4-activity) | 24-hour chart, last 7 days by model, and an hour-of-day heatmap |
+| `5` | [Projects](#5-projects) | Which projects and sessions used the most this week |
+
+### 1 Overview
+
+Every limit with its reset countdown and pace, today's numbers, the last 24 hours, and where the week's usage went.
+
+![Overview](docs/overview.png)
+
+### 2 Limits
+
+Each limit in detail: percent used and left, burn rate, projection at reset, and the usage trend since the window started.
 
 ![Limits view](docs/limits.png)
+
+### 3 Models
+
+Tokens per model for the current 5-hour session and the week, with input, cache writes and reads, and cache hit rate.
+
 ![Models view](docs/models.png)
+
+### 4 Activity
+
+Output tokens over the last 24 hours, the last 7 days split by model, and a heatmap of the hours you work.
+
 ![Activity view](docs/activity.png)
+
+### 5 Projects
+
+The projects that used the most this week, split by model, and the heaviest individual sessions.
+
 ![Projects view](docs/projects.png)
 
 ## Install
