@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Rebuild docs/*.png from made-up data. Needs Google Chrome or Chromium."""
+"""Rebuild docs/*.png and the animated docs/*.gif from made-up data.
+
+Needs Google Chrome or Chromium, and ffmpeg for the animations (--stills skips them).
+"""
 
 import importlib.machinery
 import importlib.util
@@ -40,7 +43,8 @@ def find_browser():
     raise SystemExit("Google Chrome or Chromium is needed to render the screenshots.")
 
 
-def shot(name, draw, title="claude-usage"):
+def capture(target, draw, title, scale=2):
+    """Render what draw(console) returns to a PNG at target."""
     console = Console(record=True, width=96, force_terminal=True,
                       color_system="truecolor", file=io.StringIO())
     console.print(draw(console))
@@ -51,11 +55,32 @@ def shot(name, draw, title="claude-usage"):
         source = Path(tmp) / "shot.svg"
         source.write_text(svg, encoding="utf-8")
         subprocess.run([find_browser(), "--headless", "--disable-gpu", "--hide-scrollbars",
-                        f"--user-data-dir={tmp}/profile", "--force-device-scale-factor=2",
+                        f"--user-data-dir={tmp}/profile", f"--force-device-scale-factor={scale}",
                         "--default-background-color=00000000", "--virtual-time-budget=10000",
                         f"--window-size={width},{height}",
-                        f"--screenshot={ROOT / 'docs' / name}", source.as_uri()],
+                        f"--screenshot={target}", source.as_uri()],
                        check=True, capture_output=True, timeout=90)
+
+
+def shot(name, draw, title="claude-usage"):
+    capture(ROOT / "docs" / name, draw, title)
+
+
+def film(name, view, seconds=3.0, rate=12):
+    """An animated GIF of one claude-bots view; the demo task moves on a step each second."""
+    if not shutil.which("ffmpeg"):
+        print(f"ffmpeg not found: skipping {name}")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for index in range(int(seconds * rate)):
+            t = index / rate
+            capture(Path(tmp) / f"{index:03d}.png", lambda console: bots.Group(
+                bots.render(bots.demo(7 + int(t)), t, console.width, view=view, tabs=True),
+                bots.Text(" ")), "claude-bots", scale=1)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(rate),
+                        "-i", f"{tmp}/%03d.png", "-filter_complex",
+                        "[0:v]split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=none",
+                        str(ROOT / "docs" / name)], check=True, timeout=120)
 
 
 dashboard = app.Dashboard(60, demo=True)
@@ -64,8 +89,15 @@ for view in app.VIEWS:
     dashboard.view = view
     shot(f"{view}.png", lambda console: dashboard.render(console, tabs=True))
 
-# claude-bots: one frame of the animation, in a tall window and in a short one.
-for name, height in (("bots.png", None), ("bots-compact.png", 18)):
-    shot(name, lambda console: bots.Group(
-        bots.render(bots.demo(), 0.35, console.width, height), bots.Text(" ")),
+# claude-bots: one frame of the animation in each view, and the map in a short window.
+for view in bots.VIEWS:
+    shot("bots.png" if view == "map" else f"bots-{view}.png", lambda console: bots.Group(
+        bots.render(bots.demo(7), 0.35, console.width, view=view, tabs=True), bots.Text(" ")),
          title="claude-bots")
+shot("bots-compact.png", lambda console: bots.Group(
+    bots.render(bots.demo(7), 0.35, console.width, 18), bots.Text(" ")), title="claude-bots")
+
+# Animations: slow to build (one browser launch per frame), skipped with --stills.
+if "--stills" not in sys.argv:
+    for view in ("office", "jump", "map"):
+        film(f"bots-{view}.gif", view)

@@ -38,8 +38,30 @@ CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
 ACCENT, INK, MUTED, TRACK = "#d97757", "#e6e8ec", "#8a8f98", "#5a5e68"
 GOOD, WARNING, SLEEP = "#0aac23", "#fbb315", "#7d8bb5"
 MODEL_COLORS = {"fable": "#338ced", "opus": "#00a888", "sonnet": "#d28e05", "haiku": "#e24d8b"}
+BACKDROP = "#16171b"
 TAIL = 512 * 1024
 STALE = 30 * 60   # an unfinished subagent silent this long is shown as stalled
+BUCKETS, SPAN = 16, 30   # the pulse: this many bars, each this many seconds
+
+KINDS = {  # what a bot is doing right now: glyph, colour, word
+    "think": ("✦", "#b48ef0", "thinking"),
+    "write": ("¶", "#e6e8ec", "replying"),
+    "read": ("▤", "#5aa9f5", "reading"),
+    "search": ("◎", "#3cc8d8", "searching"),
+    "edit": ("✎", "#4cc76a", "editing"),
+    "run": ("❯", "#d97757", "running"),
+    "web": ("◍", "#2bb89a", "browsing"),
+    "agent": ("⇣", "#e86aa0", "delegating"),
+    "tool": ("◆", "#c9a227", "calling a tool"),
+}
+TOOL_KINDS = {
+    "Read": "read", "NotebookRead": "read",
+    "Grep": "search", "Glob": "search", "LS": "search", "ToolSearch": "search",
+    "Edit": "edit", "Write": "edit", "MultiEdit": "edit", "NotebookEdit": "edit",
+    "Bash": "run", "REPL": "run", "BashOutput": "run", "KillShell": "run", "Poll": "run",
+    "WebFetch": "web", "WebSearch": "web",
+    "Agent": "agent", "Task": "agent", "Workflow": "agent", "SendMessage": "agent",
+}
 
 
 # ── reading ─────────────────────────────────────────────────────────────────
@@ -98,9 +120,10 @@ def summarise(path):
                 break
             size *= 4
     except OSError:
-        return {"mtime": 0, "done": False}
+        return {"mtime": 0, "done": False, "steps": [], "beats": [], "events": [], "mix": {}}
 
-    info = {"mtime": stat.st_mtime, "done": False}
+    info = {"mtime": stat.st_mtime, "done": False, "steps": [], "beats": [], "events": [],
+            "mix": {}}
     for entry in entries:
         kind = entry.get("type")
         if kind == "ai-title":
@@ -109,24 +132,75 @@ def summarise(path):
             info["prompt"] = clean(entry.get("lastPrompt"))
         if kind not in ("user", "assistant"):
             continue
+        beat = stamp(entry.get("timestamp"))
+        if beat:
+            info["beats"].append(beat)
         message = entry.get("message") or {}
         content = message.get("content")
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
         if kind == "user":
             interrupted = "[Request interrupted" in json.dumps(content)[:300]
             info["done"] = interrupted
+            info["phase"] = "think"   # a prompt or a tool result: the model's turn
             continue
         if str(message.get("model", "")).startswith("claude"):
             info["model"] = message["model"]
         info["done"] = message.get("stop_reason") in ("end_turn", "stop_sequence", "refusal")
+        usage = message.get("usage") or {}
+        context = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                  "cache_read_input_tokens")
+                      if isinstance(usage.get(k), int))
+        if context:
+            info["context"] = context
         for block in blocks:
-            if block.get("type") == "tool_use" and block.get("name") not in ("Poll", "advisor"):
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                info["phase"] = "think"
+            elif block.get("type") == "text":
+                info["phase"] = "write"
+            elif block.get("type") == "tool_use":
+                name = clean(block.get("name"), 60)
+                info["phase"] = TOOL_KINDS.get(name, "tool")
+                if name in ("Poll", "advisor"):
+                    continue
                 args = block.get("input") or {}
                 what = next((args[k] for k in ("description", "command", "file_path",
                                                "pattern", "query", "url") if args.get(k)), "")
-                info["action"] = clean(f"{block.get('name')}: {what}" if what else block.get("name"))
+                info["action"] = clean(f"{name}: {what}" if what else name)
+                short = name.rsplit("__", 1)[-1][:16]
+                add_step(info["steps"], short)
+                kind = TOOL_KINDS.get(short, "tool")
+                info["mix"][kind] = info["mix"].get(kind, 0) + 1
+                info["events"].append((beat or stat.st_mtime, short, clean(what, 120), kind))
+    info["steps"] = info["steps"][-5:]
+    info["events"] = info["events"][-40:]
+    info["beats"] = info["beats"][-600:]
     _cache[path] = (key, info)
     return info
+
+
+def add_step(steps, name):
+    """Append a tool call to a trail, folding repeats into one step with a count."""
+    if steps and steps[-1][0] == name:
+        steps[-1][1] += 1
+    else:
+        steps.append([name, 1, TOOL_KINDS.get(name, "tool")])
+
+
+def stamp(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def pulse(beats, now):
+    """Messages per SPAN seconds over the last few minutes, oldest first."""
+    counts = [0] * BUCKETS
+    for beat in beats:
+        index = BUCKETS - 1 - int((now - beat) // SPAN)
+        if 0 <= index < BUCKETS:
+            counts[index] += 1
+    return counts
 
 
 def first_time(path):
@@ -236,7 +310,9 @@ def subagents(transcript, session_start, now):
             "type": clean(meta.get("agentType") or "agent", 40),
             "name": clean(meta.get("description")),
             "model": info.get("model") or meta.get("model") or "",
-            "action": info.get("action", ""),
+            "action": info.get("action", ""), "phase": info.get("phase"),
+            "spark": pulse(info["beats"], now), "context": info.get("context"),
+            "events": info["events"], "mix": info["mix"],
             "id": path.stem[len("agent-"):], "parent": meta.get("parentAgentId"),
             "children": [],
         })
@@ -280,33 +356,69 @@ def collect(now=None):
             "model": info.get("model", ""),
             "action": (clean("waiting for " + str(record["waitingFor"]))
                        if record.get("waitingFor") else info.get("action", "")),
+            "phase": "run" if record.get("status") == "shell" else info.get("phase"),
+            "steps": info.get("steps", []), "context": info.get("context"),
+            "spark": pulse(info.get("beats", []), now),
+            "events": info.get("events", []), "mix": info.get("mix", {}),
             "agents": subagents(transcript, started, now) if transcript else [],
             "commands": commands(record["pid"], table, children, skip),
         })
     return sessions
 
 
-def demo():
-    def agent(kind, name, model, state, age, action="", kids=()):
-        return {"type": kind, "name": name, "model": model, "state": state, "age": age,
-                "silent": 5, "action": action, "children": list(kids)}
+def demo(tick=None):
+    """Made-up bots. The busy ones step through a scripted task as time passes."""
+    tick = int(time.time() / 3) if tick is None else tick
+    beat = [0, 1, 3, 2, 5, 8, 4, 6, 9, 7, 3, 5, 8, 6, 9, 7]
 
-    def session(name, status, since, cwd, title, model, action="", agents=(), cmds=()):
+    def play(script, shift=0):
+        """Where a looping script of tool calls (None: thinking) stands at this tick."""
+        at = (tick + shift) % len(script)
+        past = [script[(at - back) % len(script)] for back in range(len(script) - 1, -1, -1)]
+        steps = []
+        for call in filter(None, past):
+            add_step(steps, call[0])
+        name, what = [call for call in past if call][-1]
+        calls = [call for call in past if call]
+        events = [(time.time() - 7 * (len(calls) - index) - shift, call[0], call[1],
+                   TOOL_KINDS[call[0]]) for index, call in enumerate(calls)]
+        mix = {}
+        for index, call in enumerate(calls * 3):
+            mix[TOOL_KINDS[call[0]]] = mix.get(TOOL_KINDS[call[0]], 0) + 1 + index % 3
+        turn = (tick + shift) % BUCKETS
+        size = (84000, 23000, 9000)[shift % 3] + 900 * (tick % 40)
+        return {"phase": TOOL_KINDS[script[at][0]] if script[at] else "think",
+                "action": f"{name}: {what}", "steps": steps[-5:],
+                "spark": beat[turn:] + beat[:turn], "context": size, "events": events, "mix": mix}
+
+    def agent(kind, name, model, state, age, live=None, kids=()):
+        return {"type": kind, "name": name, "model": model, "state": state, "age": age,
+                "silent": 5, "action": "", "children": list(kids), **(live or {})}
+
+    def session(name, status, since, cwd, title, model, action="", agents=(), cmds=(), live=None):
         return {"name": name, "status": status, "since": since, "up": 5400, "cwd": cwd,
                 "title": title, "model": model, "action": action, "agents": list(agents),
-                "commands": list(cmds)}
+                "commands": list(cmds), "context": 31000, **(live or {})}
 
+    lead = play([None, ("Read", "src/cart.ts"), ("Grep", "charge("), None,
+                 ("Edit", "src/checkout.ts"), ("Bash", "npm test"), None,
+                 ("Agent", "Review payment code")])
+    reviewer = play([("Read", "src/pay.ts"), None, ("Grep", "refund("),
+                     ("Read", "src/ledger.ts"), None], 5)
+    scout = play([("Grep", "charge("), ("Read", "src/api/orders.ts"),
+                  ("Glob", "src/**/*.ts"), None], 8)
     return [
         session("web-shop-4a", "busy", 94, "~/code/web-shop", "Rebuild the checkout flow",
-                "claude-opus-5-5", "Agent: Review payment code", [
+                "claude-opus-5-5", agents=[
                     agent("general-purpose", "Review payment code", "claude-sonnet-5-5",
-                          "working", 71, "Read: src/pay.ts", [
+                          "working", 71, reviewer, [
                               agent("Explore", "Find callers of charge()", "claude-haiku-5-5",
-                                    "working", 18, "Grep: charge(")]),
+                                    "working", 18, scout)]),
                     agent("Explore", "Map the cart module", "claude-haiku-5-5", "done", 42),
-                ], [("npm test -- --watch", 63)]),
+                ], cmds=[("npm test -- --watch", 63)], live=lead),
         session("api-server-c1", "waiting", 210, "~/code/api-server", "Add rate limiting",
-                "claude-sonnet-5-5", "waiting for permission prompt"),
+                "claude-sonnet-5-5", "waiting for permission prompt",
+                live={"steps": [["Read", 2, "read"], ["Edit", 1, "edit"], ["Bash", 1, "run"]]}),
         session("notes-9e", "idle", 3900, "~/notes", "Tidy meeting notes", "claude-haiku-5-5"),
         session("blog-2f", "idle", 86500, "~/code/blog", "Fix the RSS feed", "claude-sonnet-5-5"),
     ]
@@ -314,19 +426,32 @@ def demo():
 
 # ── sprites ─────────────────────────────────────────────────────────────────
 
-DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))  # braille bit by (row, col)
-BIG = {"cols": 10, "rows": 4, "cx": 7.5, "rx": 6.0, "ry": 5.2, "jump": 3.0,
-       "eyes": (-3, 2), "eye_w": 2, "eye_h": 3, "antenna": 2}
-SMALL = {"cols": 6, "rows": 2, "cx": 3.5, "rx": 3.9, "ry": 2.9, "jump": 1.6,
-         "eyes": (-2, 1), "eye_w": 1, "eye_h": 2, "antenna": 0}
+BIG = {"cols": 10, "rows": 4}
+SMALL = {"cols": 6, "rows": 2}
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
-
-def braille(pixels, cols, rows):
-    cells = [[0] * cols for _ in range(rows)]
-    for x, y in pixels:
-        if 0 <= x < cols * 2 and 0 <= y < rows * 4:
-            cells[y // 4][x // 2] |= DOTS[y % 4][x % 2]
-    return ["".join(chr(0x2800 + bits) if bits else " " for bits in row) for row in cells]
+QUIPS = {  # what goes through a bot's head, by what it is doing
+    "think": ("hmm, what if I just… no.", "consulting my inner rubber duck",
+              "it's always the cache", "one more thought, promise",
+              "have we tried turning it off and on?"),
+    "write": ("let me explain…", "typing with ten fingers I don't have", "so, long story short"),
+    "read": ("who wrote this? …oh, me", "so many semicolons", "ooh, a TODO from 2019",
+             "speed-reading, don't mind me"),
+    "search": ("it's in here somewhere", "grep grep grep", "needle, meet haystack"),
+    "edit": ("tabs or spaces? yes.", "deleting code is my cardio", "this fix is load-bearing",
+             "measure twice, edit once"),
+    "run": ("please pass please pass", "it works on my terminal", "exit 0 is my favourite number",
+            "have you met my friend, sudo?"),
+    "web": ("surfing responsibly", "not doom-scrolling, researching"),
+    "agent": ("minions, assemble!", "I'll supervise", "delegation is a skill"),
+    "tool": ("beep boop, tool time", "there's a tool for that"),
+    "waiting": ("hellooo? human?", "I'll just wait here then", "permission to be awesome?",
+                "tap tap… is this thing on?"),
+    "idle": ("dreaming of electric sheep", "zzz… segfault… zzz", "five more minutes",
+             "counting tokens to sleep"),
+    "done": ("nailed it", "ta-da!", "and I'd do it again"),
+    "stalled": ("is anyone there?", "I think I'm stuck", "send snacks"),
+}
 
 
 def phase(name):
@@ -334,9 +459,121 @@ def phase(name):
     return zlib.crc32(name.encode()) / 2 ** 32
 
 
-def motion(state, t, offset):
+def acting(state):
+    return state in ("busy", "working", "shell")
+
+
+def quip(state, doing, name, t):
+    """A thought for this bot, changed every few seconds."""
+    lines = QUIPS.get(doing if acting(state) else state) or QUIPS["tool" if acting(state) else "idle"]
+    return lines[zlib.crc32(f"{name}{int(t / 7 + phase(name) * 7)}".encode()) % len(lines)]
+
+
+def face(state, t, offset, doing):
+    """Eye and mouth for one instant: the bot's mood in two characters."""
+    if state == "stalled":
+        return "x", "~"
+    if state == "done":
+        return "^", "‿"
+    if state == "waiting":
+        return "◉", "oO"[int(t * 2) % 2]
+    if not acting(state):
+        return "─", "‿"
+    beat = int(t * 5 + offset * 4)
+    if (t + offset * 4) % 3.4 < 0.15:
+        eye = "─"
+    elif doing == "think":
+        eye = "◔"
+    elif doing in ("read", "search"):                # eyes run along the line
+        eye = "◐●◑●"[beat % 4]
+    else:
+        eye = "●"
+    mouth = {"think": "~", "read": "-", "search": "-", "write": "o‿"[beat % 2]}.get(doing)
+    return eye, mouth or "‿▿"[beat // 2 % 2]
+
+
+def sprite(state, t, name, size, doing=None):
+    """Rows of one robot, the row under it, and the colours of cells that are not body.
+
+    While it works, the bot acts out what it is doing: it stands still under
+    rising bubbles while the model thinks, its eyes sweep while it reads or
+    searches, and otherwise it dances, waving the tool it holds.
+    """
+    offset = phase(name)
+    work = acting(state)
+    eye, mouth = face(state, t, offset, doing)
+    glyph, tint, _ = KINDS.get(doing, ("•", None, ""))
+    held = f"bold {tint}" if tint else None
+    beat = int(t * 5 + offset * 4)
+    calm = doing in ("think", "read", "search")
+    dance = work and not calm
+    snooze = int(t * 1.5 + offset * 4) % 3
+    marks = {}
+
+    if size is SMALL:
+        legs = ("╰┴─┬╯", "╰┬─┴╯")[beat % 2] if dance else "╰┬─┬╯"
+        rows = [list(f"[{eye}{mouth}{eye}] "), list(legs + " ")]
+        marks.update({(0, 1): f"bold {INK}", (0, 3): f"bold {INK}"})
+        if work and doing == "think":
+            rows[0][5] = "°○"[beat // 2 % 2]
+        elif work:
+            rows[beat % 2 if dance else 0][5] = glyph
+        elif state == "waiting":
+            rows[0][5] = "?!"[int(t * 2) % 2]
+        elif state == "done":
+            rows[0][5] = "✔"
+        elif snooze:
+            rows[0][5] = "zZ"[snooze - 1]
+        if held:
+            marks.update({(0, 5): held, (1, 5): held})
+        return ["".join(row) for row in rows], " ▔▔▔  ", marks
+
+    if dance:                                        # one arm up, then the other
+        arms = ("╭", "╯") if beat % 2 else ("╰", "╮")
+    elif state == "waiting":                         # both arms waving for you
+        arms = ("╰", "╯") if int(t * 4) % 2 else ("╭", "╮")
+    else:
+        arms = ("╭", "╮") if work or state == "done" else (" ", " ")
+    sides = "││" if arms[0] == " " else "┤├"
+    lips = {"‿": "╰─╯", "▿": "╰▿╯", "-": " ─ "}.get(mouth, f" {mouth} ")
+    tip = "·" if state in ("idle", "stalled") else "◉" if beat % 2 or not work else "○"
+    rows = [list(f"    {tip}     "), list(" ╭──┴──╮  "),
+            list(f"{arms[0]}{sides[0]} {eye} {eye} {sides[1]}{arms[1]} "), list(f" │ {lips} │  ")]
+    feet = (" ╰┴───┬╯  ", " ╰┬───┴╯  ")[beat % 2] if dance else " ╰┬───┬╯  "
+    marks.update({(2, 3): f"bold {INK}", (2, 5): f"bold {INK}"})
+    if tint:
+        marks[(0, 4)] = tint
+    if work and doing == "think":                    # thought bubbles rise and grow
+        for index, (row, col) in enumerate(((1, 8), (0, 8), (0, 9))):
+            if (beat // 2 + index) % 3 != 2:
+                rows[row][col] = "·∘○"[index]
+                marks[(row, col)] = tint
+    elif work:                                       # the tool is in the raised hand
+        row = (1 if arms[1] == "╯" else 3) if dance else 3
+        rows[row][9] = glyph
+        if held:
+            marks[(row, 9)] = held
+    elif state == "waiting":
+        rows[0][8] = "?!"[int(t * 2) % 2]
+    elif state == "done":
+        rows[0][8] = "✔"
+    elif state == "idle":                            # asleep: z's drift up and away
+        for index, (row, col) in enumerate(((1, 8), (0, 9))):
+            if snooze > index:
+                rows[row][col] = "zZ"[index]
+    return ["".join(row) for row in rows], feet, marks
+
+
+DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))  # braille bit by (row, col)
+ROUND = {"cols": 14, "rows": 6, "cx": 13.5, "rx": 9.0, "ry": 8.0, "jump": 6.5,
+         "eyes": (-5, 3), "eye_w": 2, "eye_h": 3}
+PEA = {"cols": 6, "rows": 2, "cx": 3.5, "rx": 3.9, "ry": 2.9, "jump": 1.6,
+       "eyes": (-2, 1), "eye_w": 1, "eye_h": 2}
+
+
+def hop(state, t, offset):
     """Height above the ground (0-1) and body stretch for one instant."""
-    if state in ("busy", "working", "shell"):
+    if acting(state):
         lift = abs(math.sin(math.pi * (t / 0.7 + offset)))
         squash = max(0.0, 1 - lift / 0.35)          # flatten as it lands
         return lift, 1 + 0.18 * squash, 1 - 0.18 * squash
@@ -347,67 +584,108 @@ def motion(state, t, offset):
     return 0, 1 + 0.04 * breath, 1 - 0.09 * breath
 
 
-def sprite(state, t, name, size):
-    """Rows of one bot, plus its shadow. Width and height never change."""
+def ball(state, t, name, size, doing=None):
+    """A round face of braille dots that jumps: rows, its shadow, and cell colours."""
     cols, rows, cx = size["cols"], size["rows"], size["cx"]
     offset = phase(name)
-    awake = state in ("busy", "working", "shell", "waiting")
-    lift, wide, tall = motion(state, t, offset)
+    work = acting(state)
+    awake = work or state == "waiting"
+    lift, wide, tall = hop(state, t, offset)
     rx, ry = size["rx"] * wide, size["ry"] * tall
     cy = rows * 4 - 0.5 - ry - lift * size["jump"]   # the body rests on the bottom edge
     pixels = {(x, y) for x in range(cols * 2) for y in range(rows * 4)
               if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.05}
 
+    middle = int(cx + 0.5)
     blink = awake and (t + offset * 4) % 3.4 < 0.15
-    look = (0, 0, 1, 0, -1)[int(t / 1.3 + offset * 5) % 5] if state in ("busy", "working") else 0
-    eye_y = round(cy) - 1
+    look = (0, 0, 1, 0, -1)[int(t / 1.3 + offset * 5) % 5] if work else 0
+    eye_y = round(cy) - (3 if rows > 2 else 1)
     for side in size["eyes"]:
-        left = int(cx + 0.5) + side + look
-        if not awake or blink:                       # closed: a flat line
+        left = middle + side + look
+        if blink or state in ("idle", "stalled"):    # closed: a flat line
             wider = left - (side < 0)                # grows outwards, so eyes stay apart
             holes = [(wider + dx, eye_y + 1) for dx in range(size["eye_w"] + 1)]
+        elif state == "done":                        # happy: two little arches
+            holes = [(left, eye_y + 1), (left + 1, eye_y), (left + 2, eye_y + 1)]
         else:
             holes = [(left + dx, eye_y + dy)
                      for dx in range(size["eye_w"]) for dy in range(size["eye_h"])]
         pixels.difference_update(holes)
-    if size["antenna"]:
-        top = int(cy - ry)
-        sway = round(math.sin(t * 5 + offset * 6)) if awake else 1
-        pixels.update({(int(cx), top), (int(cx + 0.5) + sway, top - 1),
-                       (int(cx + 0.5) + sway, top - 2)})
+    if rows > 2:                                     # a mouth, on faces big enough for one
+        low = round(cy) + 3
+        if work and lift > 0.55 or state == "waiting":   # "o" at the top of a jump
+            mouth = [(middle + dx, low + dy) for dx in (-1, 0) for dy in (0, 1, 2)]
+        elif awake or state == "done":               # a smile
+            mouth = [(middle + dx, low + 1 - (abs(dx + 0.5) > 3)) for dx in range(-5, 4)]
+        else:
+            mouth = [(middle + dx, low + 1) for dx in range(-2, 1)]
+        pixels.difference_update(mouth)
 
     art = [list(row) for row in braille(pixels, cols, rows)]
-    if state in ("busy", "working", "shell"):        # a spark circling the head
+    marks = {}
+    glyph, tint, _ = KINDS.get(doing, ("•", None, ""))
+    if work:                                         # the tool in hand circles the head
         turn = t * 4 + offset * 6
         col = round((cols - 1) / 2 + (cols / 2 - 0.5) * math.cos(turn))
         row = 0 if math.sin(turn) < 0 else rows - 1
         if art[row][col] == " ":
-            art[row][col] = "•"
+            art[row][col] = glyph
+            if tint:
+                marks[(row, col)] = f"bold {tint}"
     elif state == "waiting":
-        art[0][cols - 1] = "?" if int(t * 2) % 2 else "!"
+        art[0][cols - 1] = "?!"[int(t * 2) % 2]
+    elif state == "done":
+        art[0][cols - 1] = "✔"
     else:                                            # asleep: z's drift up and away
         for index, letter in enumerate("zZ" if rows < 3 else "zzZ"):
             rise = (t / 2.4 + offset + index / (2 if rows < 3 else 3)) % 1
-            row = rows - 1 - int(rise * rows)
-            col = cols - 2 + (rise > 0.5)
+            row, col = rows - 1 - int(rise * rows), cols - 2 + (rise > 0.5)
             if art[row][col] in (" ", "z", "Z"):
                 art[row][col] = letter
     radius = max(1, round(rx / 2 * (1 - 0.6 * lift)))
-    middle = int(cx / 2 + 0.5)
-    shadow = "".join("▔" if abs(c - middle) < radius else " " for c in range(cols))
-    return ["".join(row) for row in art], shadow
+    centre = int(cx / 2 + 0.5)
+    shadow = "".join("▔" if abs(c - centre) < radius else " " for c in range(cols))
+    return ["".join(row) for row in art], shadow, marks
 
 
-def tiny(state, t, name):
-    """A one-cell bot for the compact line."""
-    offset = phase(name)
-    if state in ("busy", "working", "shell"):
-        return "⣤⠶⠛⠶"[int(t * 8 + offset * 4) % 4] + " "
-    if state == "waiting":
-        return "⣤" + ("?" if int(t * 2) % 2 else "!")
-    if state == "done":
-        return "⣤✓"
-    return "⣤" + "z Z "[int(t * 1.5 + offset * 4) % 4]
+def braille(pixels, cols, rows):
+    cells = [[0] * cols for _ in range(rows)]
+    for x, y in pixels:
+        if 0 <= x < cols * 2 and 0 <= y < rows * 4:
+            cells[y // 4][x // 2] |= DOTS[y % 4][x % 2]
+    return ["".join(chr(0x2800 + bits) if bits else " " for bits in row) for row in cells]
+
+
+def painted(art, index, color, marks):
+    """One sprite row as styled parts: the body in its colour, marks in theirs."""
+    return [(char, marks.get((index, col), color)) for col, char in enumerate(art[index])]
+
+
+def tiny(state, t, name, doing=None):
+    """A bot as a face, for one-line rows."""
+    eye, mouth = face(state, t, phase(name), doing)
+    return f"[{eye}{mouth}{eye}]"
+
+
+class Canvas:
+    """A grid of styled cells to place things on freely."""
+
+    def __init__(self, width, height):
+        self.width, self.height = width, height
+        self.cells = [[(" ", "")] * width for _ in range(height)]
+
+    def put(self, x, y, text, style=""):
+        for index, char in enumerate(text):
+            if 0 <= y < self.height and 0 <= x + index < self.width:
+                self.cells[y][x + index] = (char, style or "")
+        return x + len(text)
+
+    def write(self, x, y, parts):
+        for text, style in parts:
+            x = self.put(x, y, text, style)
+
+    def rows(self):
+        return [line(*row) for row in self.cells]
 
 
 # ── drawing ─────────────────────────────────────────────────────────────────
@@ -425,6 +703,12 @@ def duration(seconds):
     return f"{seconds // 86400}d {seconds % 86400 // 3600}h"
 
 
+def tokens(count):
+    if count >= 1e6:
+        return f"{count / 1e6:.1f}M"
+    return f"{round(count / 1000)}k" if count >= 1000 else str(count)
+
+
 def model_name(model):
     return re.sub(r"-\d{8}$|\[.*\]$", "", model.replace("claude-", ""))
 
@@ -433,9 +717,15 @@ def model_color(model):
     return next((c for family, c in MODEL_COLORS.items() if family in model), MUTED)
 
 
+def blend(color, amount, base=BACKDROP):
+    """A colour faded towards another: 1 keeps it, 0 gives the other."""
+    mix = zip(*(tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (color, base)))
+    return "#" + "".join(f"{round(low + (high - low) * amount):02x}" for high, low in mix)
+
+
 def mood(status):
     """Colour, icon and word for a state."""
-    if status in ("busy", "working", "shell"):
+    if acting(status):
         return ACCENT, "●", "running shell" if status == "shell" else "working"
     if status == "waiting":
         return WARNING, "▲", "needs you"
@@ -465,20 +755,110 @@ def short_path(path):
     return "~" + path[len(home):] if path.startswith(home) else path
 
 
-def session_bot(s, t, small):
+def activity(doing, action):
+    """What a working bot is doing this instant, and the tool call behind it."""
+    if doing not in KINDS:
+        return [("⤷ " + action, MUTED)] if action else []
+    glyph, color, word = KINDS[doing]
+    lead = "after " if doing in ("think", "write") else "⤷ "
+    return [(f"{glyph} {word}", color)] + ([("  " + lead + action, MUTED)] if action else [])
+
+
+def trail(steps, doing, t, live):
+    """The latest tool calls, oldest fading out, ending in what is happening now."""
+    parts = []
+    for index, (name, count, kind) in enumerate(steps):
+        glyph, color, _ = KINDS[kind]
+        current = live and index == len(steps) - 1 and doing not in ("think", "write")
+        fade = 0.3 + 0.7 * (index + 1) / len(steps) if live else 0.4
+        parts += [(" ▸ ", TRACK)] * bool(parts)
+        parts.append((f"{glyph} {name}" + (f" ×{count}" if count > 1 else ""),
+                      f"bold {color}" if current else blend(color, fade)))
+    if live and doing in ("think", "write"):
+        _, color, word = KINDS[doing]
+        parts += [(" ▸ ", TRACK)] * bool(parts)
+        parts.append((f"{SPIN[int(t * 10) % 10]} {word}", color))
+    return parts
+
+
+def spark(counts, color):
+    """A bar per SPAN seconds of transcript activity; quiet spans stay flat and dim."""
+    top = max(4, max(counts, default=0))
+    return [("▁▂▃▄▅▆▇█"[n * 8 // (top + 1)] if n else "▁", color if n else TRACK)
+            for n in counts]
+
+
+def gauges(node, color, bars=BUCKETS):
+    """Recent activity and context size, for the right of a bot's header."""
+    counts = (node.get("spark") or [])[-bars:]
+    parts = spark(counts, color) if any(counts) else []
+    if node.get("context"):
+        parts += [("  ", "")] * bool(parts) + [(tokens(node["context"]) + " ctx", MUTED)]
+    return parts
+
+
+def frame(rows, width, title, right, edge, glow=None, t=0):
+    """Rows in a rounded box, the title and gauges set into its top border.
+    With glow, a highlight runs along the top: the session is at work."""
+    inner = max(1, width - 4)
+    left, tail = line(*title), line(*right)
+    if left.cell_len + tail.cell_len + 10 > width:
+        tail = line()
+    left.truncate(max(1, width - 7), overflow="ellipsis")
+    fill = max(0, width - 6 - left.cell_len - (tail.cell_len + 3 if tail.cell_len else 0))
+    head = max(0, min(fill, int(t * 30) % (fill + 30))) if glow else 0
+    start = max(0, head - 5)
+    top = line(("╭─ ", edge)) + left + line(
+        (" " + "─" * start, edge), ("─" * (head - start), glow or edge),
+        ("─" * (fill - head), edge))
+    if tail.cell_len:
+        top = top + line((" ", "")) + tail + line((" ─╮", edge))
+    else:
+        top.append("─╮", style=edge)
+    boxed = [top]
+    for row in rows:
+        row = row.copy()
+        row.truncate(inner, overflow="ellipsis", pad=True)
+        boxed.append(line(("│ ", edge)) + row + line((" │", edge)))
+    return boxed + [line(("╰" + "─" * (width - 2) + "╯", edge))]
+
+
+def session_head(s, t):
     state, color = state_text(s["status"], s["since"], t)
     head = [(s["name"], f"bold {INK}"), ("  ", ""), (state, color)]
     if s["model"]:
         head += [("  ", ""), (model_name(s["model"]), model_color(s["model"]))]
-    if small:
-        return [line((tiny(s["status"], t, s["name"]) + " ", color), *head,
-                     ("  " + s["title"], MUTED))]
-    art, shadow = sprite(s["status"], t, s["name"], BIG)
-    action = "⤷ " + s["action"] if s["status"] != "idle" and s["action"] else ""
-    text = [head, [(s["title"] or "(no title yet)", INK)],
-            [(f"{short_path(s['cwd'])} · up {duration(s['up'])}", MUTED)], [(action, MUTED)]]
-    rows = [line((" " + art[i] + "  ", color), *text[i]) for i in range(BIG["rows"])]
-    return rows + [line((" " + shadow, TRACK))]
+    return head, color
+
+
+def session_line(s, t):
+    head, color = session_head(s, t)
+    return line((tiny(s["status"], t, s["name"], s.get("phase")) + " ", color), *head,
+                ("  " + s["title"], MUTED))
+
+
+def session_card(s, t):
+    """A session drawn in full: its rows, then what its frame needs."""
+    head, color = session_head(s, t)
+    live = acting(s["status"])
+    doing = s.get("phase") if live else None
+    art, shadow, marks = sprite(s["status"], t, s["name"], BIG, doing)
+    if live:
+        now = activity(doing, s["action"])
+    else:
+        now = [("⤷ " + s["action"], MUTED)] if s["status"] != "idle" and s["action"] else []
+    text = [[(s["title"] or "(no title yet)", INK)],
+            [(f"{short_path(s['cwd'])} · up {duration(s['up'])}", MUTED)],
+            now, trail(s.get("steps") or [], doing, t, live)]
+    rows = [line(*painted(art, i, color, marks), ("  ", ""), *text[i])
+            for i in range(BIG["rows"])]
+    rows.append(line((shadow, color), ("  ° ", TRACK),
+                     (quip(s["status"], doing, s["name"], t), f"italic {MUTED}")))
+    if s["status"] == "waiting":                     # the border itself asks for you
+        edge = blend(WARNING, 0.35 + 0.5 * abs(math.sin(t * 2.5)))
+    else:
+        edge = blend(color, 0.5 if live else 0.6)
+    return rows, head, gauges(s, color), edge, color if live else None
 
 
 CARD = 40
@@ -491,12 +871,12 @@ def dorm(sleepers, t, width):
     for start in range(0, len(sleepers), across):
         cards = []
         for s in sleepers[start:start + across]:
-            art, shadow = sprite("idle", t, s["name"], BIG)
+            art, shadow, _ = sprite("idle", t, s["name"], BIG)
             state, color = state_text("idle", s["since"], t)
             text = [(s["name"], f"bold {INK}"), (state, color),
                     (model_name(s["model"]), model_color(s["model"])), (s["title"], MUTED)]
             card = [line((" " + art[i] + "  ", color), text[i]) for i in range(BIG["rows"])]
-            cards.append(card + [line((" " + shadow, TRACK))])
+            cards.append(card + [line((" " + shadow, color))])
         for parts in zip(*cards):
             row = Text(no_wrap=True, overflow="ellipsis")
             for part in parts:
@@ -522,29 +902,33 @@ def agent_rows(node, prefix, last, t, small):
     if "command" in node:
         if len(prefix) > 36:
             return []
-        gear = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10) % 10]
+        gear = SPIN[int(t * 10) % 10]
         return [link(prefix, last, t, False) + line((gear + " ", ACCENT), (node["command"], INK),
                                                     ("  " + duration(node["age"]), MUTED))]
     state, color = state_text(node["state"], node["age"], t)
     busy = node["state"] == "working"
+    doing = node.get("phase") if busy else None
     name = node.get("id") or node["name"] or node["type"]
     head = [(node["type"], f"bold {INK}"), ("  ", ""), (state, color),
             ("  ", ""), (model_name(node["model"]), model_color(node["model"]))]
     kids = node["children"]
     if small:
-        rows = [link(prefix, last, t, busy) + line((tiny(node["state"], t, name) + " ", color),
-                                                   *head, ("  " + node["name"], MUTED))]
+        glyph, tint, _ = KINDS.get(doing, ("", MUTED, ""))
+        rows = [link(prefix, last, t, busy) + line((tiny(node["state"], t, name, doing) + " ", color),
+                                                   *head, ("  " + glyph, tint),
+                                                   (" " * bool(glyph) + node["name"], MUTED))]
     else:
-        art, shadow = sprite(node["state"], t, name, SMALL)
-        action = ""
-        if node["state"] != "done" and node["action"]:
-            quiet = f" (quiet {duration(node['silent'])})" if node["silent"] > 60 else ""
-            action = "⤷ " + node["action"] + quiet
+        art, shadow, marks = sprite(node["state"], t, name, SMALL, doing)
+        now = activity(doing, node["action"]) if node["state"] != "done" else []
+        if now and node["silent"] > 60:
+            now.append((f" (quiet {duration(node['silent'])})", MUTED))
         rail = "│" if kids else " "
+        extra = [("  ", "")] + gauges(node, color, 8) if busy else []
         rows = [
-            link(prefix, last, t, busy) + line((art[0] + " ", color), *head),
-            line((stem, TRACK), (art[1] + " ", color), (node["name"], INK)),
-            line((stem + rail + shadow[1:] + " ", TRACK), (action, MUTED)),
+            link(prefix, last, t, busy) + line(*painted(art, 0, color, marks), (" ", ""),
+                                               *head, *extra),
+            line((stem, TRACK), *painted(art, 1, color, marks), (" ", ""), (node["name"], INK)),
+            line((stem + rail + shadow[1:] + " ", TRACK), *now),
         ]
     for index, kid in enumerate(kids):
         rows += agent_rows(kid, stem, index == len(kids) - 1, t, small)
@@ -567,19 +951,20 @@ def visible(agents, keep_done):
     return shown
 
 
-def session_rows(s, t, level, keep_done):
+def session_rows(s, t, level, keep_done, width):
     small = level >= 3 or (level >= 1 and s["status"] == "idle")
-    rows = session_bot(s, t, small)
     agents = visible(s["agents"], keep_done)
     hidden = len(list(flatten(s["agents"]))) - len(list(flatten(agents)))
     nodes = agents + [{"command": c, "age": age} for c, age in s["commands"]]
+    tree = []
     for index, node in enumerate(nodes):
-        rows += agent_rows(node, "    ", index == len(nodes) - 1 and not hidden, t, level >= 2)
+        tree += agent_rows(node, "    ", index == len(nodes) - 1 and not hidden, t, level >= 2)
     if hidden:
-        rows.append(line(("    └── ", TRACK), (f"{hidden} finished earlier (press a)", MUTED)))
-    if not small:
-        rows.append(line(("", "")))
-    return rows
+        tree.append(line(("    └── ", TRACK), (f"{hidden} finished earlier (press a)", MUTED)))
+    if small:
+        return [session_line(s, t)] + tree
+    rows, head, right, edge, glow = session_card(s, t)
+    return frame(rows + tree, width, head, right, edge, glow, t)
 
 
 def asleep(s, keep_done):
@@ -593,45 +978,368 @@ def layout(sessions, t, width, level, keep_done):
     body = []
     for s in sessions:
         if s not in sleepers:
-            body += session_rows(s, t, level, keep_done)
+            body += session_rows(s, t, level, keep_done, width)
     if sleepers:
         body.append(line((" sleeping ", SLEEP), ("┄" * max(0, width - 10), TRACK)))
         body += dorm(sleepers, t, width)
     return body
 
 
-def render(sessions, t, width, height=None, keep_done=600, footer=""):
+def banner(sessions, t, width):
+    """The name with a highlight sweeping across it, the counts, and the clock."""
     agents = [a for s in sessions for a in flatten(s["agents"])]
-    busy = sum(s["status"] != "idle" for s in sessions)
-    working = sum(a["state"] == "working" for a in agents)
-    running = sum(len(s["commands"]) for s in sessions)
+    word = "CLAUDE BOTS"
+    at = (t * 10) % (len(word) + 24) - 2
+    left = [(" ◆ ", f"bold {ACCENT}")] + [
+        (char, "bold " + blend(ACCENT, min(1, abs(index - at) / 3), "#ffe9df"))
+        for index, char in enumerate(word)]
+    counts = (
+        ("●", ACCENT, sum(acting(s["status"]) for s in sessions), "working"),
+        ("▲", WARNING, sum(s["status"] == "waiting" for s in sessions), "needs you"),
+        ("○", SLEEP, sum(s["status"] == "idle" for s in sessions), "sleeping"),
+        ("⇣", KINDS["agent"][1], sum(a["state"] == "working" for a in agents), "subagent"),
+        ("❯", MUTED, sum(len(s["commands"]) for s in sessions), "process"),
+    )
+    total = [sum(column) for column in zip(*(n.get("spark") or [0] * BUCKETS
+                                             for n in [*sessions, *agents]))]
+    clock = [("  " + datetime.now().strftime("%H:%M:%S") + " ", MUTED)]
+    # Drop the fleet pulse, then the words, before the line would overflow.
+    for bars, words in ((True, True), (False, True), (False, False)):
+        text = line(*left)
+        for icon, color, count, word in counts:
+            if count:
+                many = "es" if word == "process" else "s" if word.startswith("sub") else ""
+                text.append("  " + icon + " ", style=color)
+                text.append(str(count), style=f"bold {INK}")
+                text.append(f" {word}{many if count > 1 else ''}" if words else "", style=MUTED)
+        right = line(*(spark(total, ACCENT) if bars and any(total) else []), *clock)
+        gap = width - text.cell_len - right.cell_len
+        if gap > 0:
+            break
+    return text + line((" " * max(0, gap), "")) + right
 
-    def count(n, word, many=None):
-        return f"{n} {word if n == 1 else many or word + 's'}"
 
-    top = [
-        line((" ◆ CLAUDE BOTS  ", f"bold {ACCENT}"), (datetime.now().strftime("%H:%M:%S"), MUTED)),
-        line((f" {count(len(sessions), 'session')} · {busy} active · "
-              f"{count(working, 'subagent')} working · "
-              f"{count(running, 'process', 'processes')}", INK)),
-        line(("─" * width, TRACK)),
-    ]
+def cast(sessions, keep_done):
+    """Every shown subagent with the session it belongs to."""
+    return [(s, a) for s in sessions for a in flatten(visible(s["agents"], keep_done))]
+
+
+ROOM = (46, 12)
+
+
+def room_rows(s, t, keep_done):
+    """One session at its desk: a thought, the bot, its laptop, subagents pacing."""
+    wide, tall = ROOM
+    canvas = Canvas(wide, tall)
+    state, color = state_text(s["status"], s["since"], t)
+    live = acting(s["status"])
+    doing = s.get("phase") if live else None
+    glyph, tint, _ = KINDS.get(doing, ("•", color, ""))
+
+    say = quip(s["status"], doing, s["name"], t)[:wide - 6]
+    edge = blend(color, 0.6)
+    canvas.put(1, 0, "╭" + "─" * (len(say) + 2) + "╮", edge)
+    canvas.write(1, 1, [("│ ", edge), (say, f"italic {INK}"), (" │", edge)])
+    canvas.put(1, 2, "╰" + "─" * (len(say) + 2) + "╯", edge)
+    canvas.put(5, 2, "○" if doing == "think" or s["status"] == "idle" else "┬", edge)
+
+    art, feet, marks = sprite(s["status"], t, s["name"], BIG, doing)
+    for y, row in enumerate(art + [feet]):
+        for x, char in enumerate(row):
+            if char != " ":
+                canvas.put(1 + x, 3 + y, char, marks.get((y, x), color))
+    if s["status"] == "idle":                        # tucked in
+        canvas.put(1, 6, "▟███████▙", blend(SLEEP, 0.45))
+        canvas.put(1, 7, "▀▀▀▀▀▀▀▀▀", blend(SLEEP, 0.3))
+    else:                                            # the laptop
+        screen = f"{glyph} {SPIN[int(t * 10) % 10]}" if live else " ??"[:3] if int(t * 2) % 2 else "   "
+        canvas.put(13, 5, "╭───╮", TRACK)
+        canvas.write(13, 6, [("│", TRACK), (screen.ljust(3), f"bold {tint}"), ("│", TRACK)])
+        canvas.put(12, 7, "╘═════╛", TRACK)
+
+    crew = list(flatten(visible(s["agents"], keep_done)))
+    lane = (wide - 21) // max(1, min(3, len(crew)))
+    for index, agent in enumerate(crew[:3]):         # subagents pace their lane
+        busy = agent["state"] == "working"
+        name = agent.get("id") or agent["name"] or agent["type"]
+        small, _, small_marks = sprite(agent["state"], t, name, SMALL,
+                                       agent.get("phase") if busy else None)
+        swing = abs((t / 3 + phase(name) * 2) % 2 - 1) if busy else 0.5
+        left = 21 + index * lane + round(swing * (lane - 6))
+        for y, row in enumerate(small):
+            for x, char in enumerate(row):
+                if char != " ":
+                    canvas.put(left + x, 6 + y, char,
+                               small_marks.get((y, x), mood(agent["state"])[0]))
+    notes = ([f"+{len(crew) - 3} more"] if len(crew) > 3 else []) + (
+        [f"{SPIN[int(t * 10) % 10]} {len(s['commands'])} running"] if s["commands"] else [])
+    if notes:
+        canvas.put(21, 4, " · ".join(notes), MUTED)
+
+    canvas.put(0, 8, "━" * (wide - 1), blend(color, 0.35))
+    canvas.write(1, 9, [(s["name"], f"bold {INK}"), ("  ", ""), (state, color)])
+    canvas.write(1, 10, activity(doing, s["action"]) if live else [(s["title"], MUTED)])
+    for y in (9, 10):                                # keep a gap to the next desk
+        canvas.put(wide - 2, y, "  ")
+    return canvas.rows()
+
+
+def office(sessions, t, width, room, keep_done):
+    """Every session at its desk, side by side."""
+    across = max(1, width // ROOM[0])
+    rows = []
+    for start in range(0, len(sessions), across):
+        band = [room_rows(s, t, keep_done) for s in sessions[start:start + across]]
+        for parts in zip(*band):
+            row = Text(no_wrap=True, overflow="ellipsis")
+            for part in parts:
+                row.append_text(part)
+            rows.append(row)
+    return rows
+
+
+def feed(sessions, t, width, room, keep_done):
+    """Tool calls from every session and subagent as they happen, newest last."""
+    events = [(e, s["name"], "") for s in sessions for e in s.get("events") or []]
+    events += [(e, s["name"], a["type"]) for s in sessions for a in flatten(s["agents"])
+               for e in a.get("events") or []]
+    events.sort(key=lambda item: item[0][0])
+    events = events[-max(1, (room or 26) - 1):]
+    if not events:
+        return [line(("  No tool calls yet.", MUTED))]
+    pad = min(36, max(len(owner) + (len(sub) + 3 if sub else 0) for _, owner, sub in events))
+    rows = [line((" every tool call, newest at the bottom", MUTED))]
+    for index, ((when, name, what, kind), owner, sub) in enumerate(events):
+        age = len(events) - 1 - index
+        ink = blend(INK, max(0.4, 1 - age * 0.05))
+        glyph, color, _ = KINDS[kind]
+        who = line((owner, f"bold {ink}"), (" › " + sub if sub else "", blend(SLEEP, 0.9)))
+        who.truncate(pad, overflow="ellipsis", pad=True)
+        cursor = ("▌" if int(t * 2) % 2 else " ") if age == 0 else ""
+        rows.append(line((" " + datetime.fromtimestamp(when).strftime("%H:%M:%S") + "  ", MUTED))
+                    + who + line(("  " + f"{glyph} {name}".ljust(12), color if age < 3 else
+                                  blend(color, 0.7)), (" " + what, ink), (" " + cursor, ACCENT)))
+    return rows
+
+
+def board(sessions, t, width, room, keep_done):
+    """Sessions and subagents as cards, in a column per state."""
+    columns = {"working": [], "needs you": [], "sleeping": [], "finished": []}
+
+    def card(key, state, name, doing, top, about, now):
+        color = mood(state)[0]
+        columns[key].append([
+            line((" " + tiny(state, t, name, doing) + " ", color), *top),
+            line(("       " + about, MUTED)), line(("       ", ""), *now), line()])
+
+    for s in sessions:
+        live = acting(s["status"])
+        doing = s.get("phase") if live else None
+        state, color = state_text(s["status"], s["since"], t)
+        key = "working" if live else "needs you" if s["status"] == "waiting" else "sleeping"
+        card(key, s["status"], s["name"], doing, [(s["name"], f"bold {INK}")], s["title"],
+             activity(doing, s["action"]) if live and doing else [(state, color)])
+    for s, agent in cast(sessions, keep_done):
+        busy = agent["state"] == "working"
+        doing = agent.get("phase") if busy else None
+        state, color = state_text(agent["state"], agent["age"], t)
+        key = "working" if busy else "finished" if agent["state"] == "done" else "needs you"
+        card(key, agent["state"], agent.get("id") or agent["name"], doing,
+             [(agent["type"], f"bold {INK}"), (" ‹ " + s["name"], MUTED)], agent["name"],
+             activity(doing, agent["action"]) if busy and doing else [(state, color)])
+
+    heads = {"working": ("●", ACCENT), "needs you": ("▲", WARNING),
+             "sleeping": ("○", SLEEP), "finished": ("✔", GOOD)}
+    per_band = 4 if width >= 110 else 2
+    span = max(12, width // per_band)
+    rows = []
+    for start in range(0, 4, per_band):
+        stacks = []
+        for key in list(columns)[start:start + per_band]:
+            icon, color = heads[key]
+            cards = [row for item in columns[key] for row in item] or [
+                line(("   nobody here", TRACK)), line()]
+            stacks.append([line((f" {icon} {key.upper()} ", f"bold {color}"),
+                                (str(len(columns[key])), MUTED)),
+                           line((" " + "━" * (span - 3), blend(color, 0.6)))] + cards)
+        for index in range(max(map(len, stacks))):
+            row = Text(no_wrap=True, overflow="ellipsis")
+            for stack in stacks:
+                part = stack[index].copy() if index < len(stack) else line()
+                part.truncate(span - 1, overflow="ellipsis", pad=True)
+                row.append_text(part)
+                row.append(" ")
+            rows.append(row)
+    return rows
+
+
+def stats(sessions, t, width, room, keep_done):
+    """Who is busiest, whose context is biggest, which tools they reach for."""
+    def meter(value, top, size, color):
+        filled = min(size, round(size * value / top)) if top else 0
+        return [("█" * filled, color), ("░" * (size - filled), TRACK)]
+
+    table = []
+    for s in sessions:
+        crew = list(flatten(s["agents"]))
+        mix = {}
+        for node in [s, *crew]:
+            for kind, count in (node.get("mix") or {}).items():
+                mix[kind] = mix.get(kind, 0) + count
+        table.append({"s": s, "crew": len(crew), "mix": mix, "context": s.get("context") or 0,
+                      "beats": sum(sum(n.get("spark") or []) for n in [s, *crew])})
+    most = max(row["beats"] for row in table)
+    deep = max(row["context"] for row in table)
+    name_w = min(22, max(len(row["s"]["name"]) for row in table))
+    bar = max(8, min(24, (width - name_w - 44) // 3))
+    rows = [line((" " * (name_w + 9) + "messages, 8 min".ljust(bar + 7) + "context".ljust(bar + 8)
+                  + "tool calls", MUTED))]
+    for row in table:
+        s = row["s"]
+        color = mood(s["status"])[0]
+        calls = sum(row["mix"].values())
+        mixed = []
+        for kind, count in sorted(row["mix"].items(), key=lambda item: -item[1]):
+            mixed.append(("█" * max(1, round(bar * count / calls)), KINDS[kind][1]))
+        mixed = line(*mixed) if calls else line(("░" * bar, TRACK))
+        mixed.truncate(bar, overflow="crop", pad=True)
+        rows.append(
+            line((" " + tiny(s["status"], t, s["name"], s.get("phase")) + " ", color),
+                 (s["name"][:name_w].ljust(name_w + 2), f"bold {INK}"),
+                 *meter(row["beats"], most, bar, ACCENT), (f" {row['beats']:>4}  ", INK),
+                 *meter(row["context"], deep, bar, KINDS["think"][1]),
+                 (f" {tokens(row['context']):>5}  ", INK))
+            + mixed + line((f" {calls:>4}", INK)))
+    total = {}
+    for row in table:
+        for kind, count in row["mix"].items():
+            total[kind] = total.get(kind, 0) + count
+    if total:
+        rows += [line(), line((" tools  ", MUTED), *[
+            part for kind, count in sorted(total.items(), key=lambda item: -item[1])
+            for part in ((KINDS[kind][0] + " ", KINDS[kind][1]),
+                         (f"{KINDS[kind][2]} {count}   ", MUTED))])]
+
+    def award(title, rows_in, key, text):
+        best = max(rows_in, key=key, default=None)
+        if best and key(best):
+            s = best["s"]
+            return [line((" ★ ", WARNING), (title.ljust(16), f"bold {INK}"),
+                         (tiny(s["status"], t, s["name"], s.get("phase")) + " ", mood(s["status"])[0]),
+                         (s["name"], f"bold {INK}"), ("  " + text(best), MUTED))]
+        return []
+
+    idle = [row for row in table if row["s"]["status"] == "idle"]
+    stuck = [row for row in table if row["s"]["status"] == "waiting"]
+    rows += [line(), line((" awards", MUTED))]
+    rows += award("busiest bee", table, lambda r: r["beats"],
+                  lambda r: f"{r['beats']} messages in the last 8 minutes")
+    rows += award("biggest brain", table, lambda r: r["context"],
+                  lambda r: f"{tokens(r['context'])} tokens of context to remember")
+    rows += award("boss mode", table, lambda r: r["crew"],
+                  lambda r: f"{r['crew']} subagent{'s' * (r['crew'] != 1)} doing the actual work")
+    rows += award("marathon bot", table, lambda r: r["s"]["up"] or 0,
+                  lambda r: f"up for {duration(r['s']['up'])} without a coffee")
+    rows += award("sleepyhead", idle, lambda r: r["s"]["since"] or 0,
+                  lambda r: f"asleep for {duration(r['s']['since'])}")
+    rows += award("most patient", stuck, lambda r: r["s"]["since"] or 0,
+                  lambda r: f"has waited {duration(r['s']['since'])} for you")
+    return rows
+
+
+PAD = (38, 11)
+
+
+def pad_rows(s, t, keep_done):
+    """One session as a big round face on its own patch of ground, subagents beside it."""
+    wide, tall = PAD
+    canvas = Canvas(wide, tall)
+    state, color = state_text(s["status"], s["since"], t)
+    live = acting(s["status"])
+    doing = s.get("phase") if live else None
+
+    def place(left, top, art, shadow, marks, tone):
+        for y, row in enumerate(art):
+            for x, char in enumerate(row):
+                if char != " ":
+                    canvas.put(left + x, top + y, char, marks.get((y, x), tone))
+        canvas.put(left, top + len(art), shadow, TRACK)
+
+    place(1, 0, *ball(s["status"], t, s["name"], ROUND, doing), color)
+    crew = list(flatten(visible(s["agents"], keep_done)))
+    for index, agent in enumerate(crew[:3]):
+        busy = agent["state"] == "working"
+        name = agent.get("id") or agent["name"] or agent["type"]
+        place(17 + index * 7, 4, *ball(agent["state"], t, name, PEA,
+                                       agent.get("phase") if busy else None),
+              mood(agent["state"])[0])
+    notes = ([f"+{len(crew) - 3} more"] if len(crew) > 3 else []) + (
+        [f"{SPIN[int(t * 10) % 10]} {len(s['commands'])} running"] if s["commands"] else [])
+    canvas.put(17, 2, " · ".join(notes), MUTED)
+    canvas.write(1, 7, [(s["name"], f"bold {INK}"), ("  ", ""), (state, color)])
+    canvas.write(1, 8, activity(doing, s["action"]) if live else [(s["title"], MUTED)])
+    canvas.write(1, 9, [("° ", TRACK), (quip(s["status"], doing, s["name"], t), f"italic {MUTED}")])
+    for y in (7, 8, 9):                              # keep a gap to the next one
+        canvas.put(wide - 2, y, "  ")
+    return canvas.rows()
+
+
+def jump(sessions, t, width, room, keep_done):
+    """Round faces that jump while they work, side by side."""
+    across = max(1, width // PAD[0])
+    rows = []
+    for start in range(0, len(sessions), across):
+        band = [pad_rows(s, t, keep_done) for s in sessions[start:start + across]]
+        for parts in zip(*band):
+            row = Text(no_wrap=True, overflow="ellipsis")
+            for part in parts:
+                row.append_text(part)
+            rows.append(row)
+    return rows
+
+
+VIEWS = ("map", "office", "feed", "board", "stats", "jump")
+KEYS = "123456"
+DRAW = {"office": office, "feed": feed, "board": board, "stats": stats, "jump": jump}
+LEGEND = (("think", "think"), ("read", "read"), ("search", "search"), ("edit", "edit"),
+          ("run", "run"), ("web", "web"), ("agent", "delegate"))
+
+
+def tab_bar(view):
+    parts = [(" ", "")]
+    for index, name in enumerate(VIEWS, 1):
+        parts.append((f" {index} {name} ", f"bold {BACKDROP} on {ACCENT}" if name == view else MUTED))
+    return line(*parts)
+
+
+def footing(footer, width):
+    """Keys on the left and, where there is room, what each glyph means."""
+    text = line((footer, MUTED))
+    legend = line(*[part for kind, word in LEGEND for part in
+                    ((KINDS[kind][0] + " ", KINDS[kind][1]), (word + "  ", MUTED))])
+    gap = width - text.cell_len - legend.cell_len
+    return text + line((" " * gap, "")) + legend if gap > 1 else text
+
+
+def render(sessions, t, width, height=None, keep_done=600, footer="", view="map", tabs=False):
+    top = [banner(sessions, t, width)] + [tab_bar(view)] * tabs + [line(("─" * width, TRACK))]
+    room = None if height is None else max(1, height - len(top) - bool(footer))
     if not sessions:
-        art, shadow = sprite("idle", t, "nobody", BIG)
-        body = [line((" " + row, SLEEP)) for row in art]
+        art, feet, _ = sprite("idle", t, "nobody", BIG)
+        body = [line((" " + row, SLEEP)) for row in art + [feet]]
         body.append(line(("  No Claude Code session is running on this machine.", MUTED)))
+    elif view in DRAW:
+        body = DRAW[view](sessions, t, width, room, keep_done)
     else:
         # Shrink sleepers, then subagents, then everything, until the map fits.
         for level in range(4):
             body = layout(sessions, t, width, level, keep_done)
-            if height is None or len(top) + len(body) + bool(footer) <= height:
+            if room is None or len(body) <= room:
                 break
-    if height is not None:
-        room = max(1, height - len(top) - bool(footer))
-        if len(body) > room:
-            body = body[:room - 1] + [line((f"  … {len(body) - room + 1} more lines: "
-                                            "make the window taller", MUTED))]
-    return Group(*top, *body, *([line((footer, MUTED))] if footer else []))
+    if room is not None and len(body) > room:
+        body = body[:room - 1] + [line((f"  … {len(body) - room + 1} more lines: "
+                                        "make the window taller", MUTED))]
+    return Group(*top, *body, *([footing(footer, width)] if footer else []))
 
 
 # ── running ─────────────────────────────────────────────────────────────────
@@ -658,7 +1366,7 @@ class Scanner(threading.Thread):
                 self.error = clean(f"scan failed: {error}")
 
 
-def run_live(console, source, interval, keep_done):
+def run_live(console, source, interval, keep_done, view="map"):
     keys = termios is not None and sys.stdin.isatty()
     saved = termios.tcgetattr(sys.stdin) if keys else None
     show_all = keep_done is None
@@ -671,13 +1379,13 @@ def run_live(console, source, interval, keep_done):
                   redirect_stdout=False, redirect_stderr=False) as live:
             while True:
                 began = time.monotonic()
-                footer = " q quit · a all finished subagents · r refresh" if keys else " ctrl-c quit"
+                footer = " 1-6 view · a all finished · r refresh · q quit" if keys else " ctrl-c quit"
                 if scanner.error:
                     footer = " " + scanner.error
                 lively = any(s["status"] != "idle" or any(a["state"] == "working"
                              for a in flatten(s["agents"])) for s in scanner.sessions)
                 frame = render(scanner.sessions, began, console.width, console.height,
-                               None if show_all else 600, footer)
+                               None if show_all else 600, footer, view, tabs=True)
                 console.file.write("\x1b[?2026h")     # draw the whole frame at once
                 live.update(frame, refresh=True)
                 console.file.write("\x1b[?2026l")
@@ -690,6 +1398,11 @@ def run_live(console, source, interval, keep_done):
                     pressed = os.read(sys.stdin.fileno(), 32).decode(errors="ignore")
                     if "q" in pressed:
                         return
+                    for key in pressed:
+                        if key in KEYS:
+                            view = VIEWS[int(key) - 1]
+                    turn = ("\x1b[C" in pressed or "\t" in pressed) - ("\x1b[D" in pressed)
+                    view = VIEWS[(VIEWS.index(view) + turn) % len(VIEWS)]
                     if "a" in pressed:
                         show_all = not show_all
                     if "r" in pressed:
@@ -709,14 +1422,19 @@ def main():
     parser.add_argument("-i", "--interval", type=float, default=2,
                         help="seconds between scans (default 2)")
     parser.add_argument("--demo", action="store_true", help="show made-up bots")
+    parser.add_argument("-v", "--view", default="map",
+                        help="view to open: " + ", ".join(VIEWS) + ", or 1-6")
     args = parser.parse_args()
     console = Console()
+    view = VIEWS[int(args.view) - 1] if args.view in list(KEYS) else args.view
+    if view not in VIEWS:
+        parser.error("--view must be one of " + ", ".join(VIEWS) + ", or 1-6")
     source = demo if args.demo else collect
     keep_done = None if args.all else 600
     if args.once or not console.is_terminal:
-        console.print(render(source(), 0.35, console.width, keep_done=keep_done))
+        console.print(render(source(), 0.35, console.width, keep_done=keep_done, view=view))
     else:
-        run_live(console, source, max(0.5, args.interval), keep_done)
+        run_live(console, source, max(0.5, args.interval), keep_done, view)
 
 
 if __name__ == "__main__":
